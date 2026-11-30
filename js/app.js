@@ -1,10 +1,12 @@
 import { restoreSession, signOut } from "./auth.js";
 import { registerServiceWorker, setupConnectivityListeners, syncOfflineQueue } from "./offline.js";
+import { setupPwaLifecycle } from "./pwa.js";
 import { navigate, renderRoute } from "./router.js";
 import { showToast } from "./ui.js";
 
 async function boot() {
-  await registerServiceWorker();
+  const serviceWorkerRegistration = await registerServiceWorker();
+  setupPwaLifecycle(serviceWorkerRegistration);
   setupConnectivityListeners();
   await restoreSession();
   await syncOfflineQueue();

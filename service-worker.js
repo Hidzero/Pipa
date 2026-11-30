@@ -1,4 +1,4 @@
-const CACHE_NAME = "pipa-entregas-v28";
+const CACHE_NAME = "pipa-entregas-v42";
 const SUPABASE_CDN = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2";
 
 const APP_SHELL = [
@@ -18,17 +18,21 @@ const APP_SHELL = [
   "./js/empresa.js",
   "./js/financeiro.js",
   "./js/funcionarios.js",
+  "./js/historico.js",
   "./js/offline.js",
   "./js/pagination.js",
   "./js/permissions.js",
   "./js/pedidos.js",
+  "./js/pwa.js",
   "./js/relatorios.js",
   "./js/router.js",
   "./js/rota.js",
   "./js/sincronizacao.js",
   "./js/state.js",
   "./js/supabase.js",
+  "./js/team-scope.js",
   "./js/ui.js",
+  "./js/validators.js",
   "./assets/icon.svg",
   "./assets/icon-192.png",
   "./assets/icon-512.png"

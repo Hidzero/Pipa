@@ -1,7 +1,8 @@
-import { renderConnectionStatus } from "./offline.js";
+import { getQueueSummary, renderConnectionStatus } from "./offline.js";
 import { canViewFinance, formatAccessLevel, formatOperationalRole, isAdmin, isDriver, isDriverEmployee, isSupervisor } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
+import { applyEmployeeScope, loadVisibleEmployeeIds } from "./team-scope.js";
 import { showToast } from "./ui.js";
 
 const app = document.querySelector("#app");
@@ -115,6 +116,7 @@ async function loadDashboardData(profile) {
   const nextWeek = addDays(todayStart, 7);
   const todayKey = toInputDate(now);
   const canSeeFinancials = canViewFinance(profile);
+  const visibleEmployeeIds = await loadVisibleEmployeeIds();
 
   const [
     agendaToday,
@@ -126,10 +128,10 @@ async function loadDashboardData(profile) {
     clientes,
     locais
   ] = await Promise.all([
-    loadAgenda(profile, todayStart, tomorrowStart),
-    loadAgenda(profile, now, nextWeek),
+    loadAgenda(profile, todayStart, tomorrowStart, visibleEmployeeIds),
+    loadAgenda(profile, now, nextWeek, visibleEmployeeIds),
     loadPedidos(profile),
-    loadEntregasToday(profile, todayStart, tomorrowStart),
+    loadEntregasToday(profile, todayStart, tomorrowStart, visibleEmployeeIds),
     canSeeFinancials ? loadPagamentos(profile) : Promise.resolve([]),
     loadCaminhoes(profile),
     loadClientes(profile),
@@ -150,7 +152,7 @@ async function loadDashboardData(profile) {
   };
 }
 
-async function loadAgenda(profile, start, end) {
+async function loadAgenda(profile, start, end, visibleEmployeeIds) {
   let query = supabaseClient
     .from("agenda_entregas")
     .select("id, pedido_id, motorista_id, caminhao_id, data_inicio, data_fim, ordem, observacoes")
@@ -161,9 +163,7 @@ async function loadAgenda(profile, start, end) {
     .order("ordem", { ascending: true })
     .limit(100);
 
-  if (isDriverEmployee(profile)) {
-    query = query.eq("motorista_id", profile.id);
-  }
+  query = applyEmployeeScope(query, "motorista_id", visibleEmployeeIds);
 
   return fetchRows(query, "Nao foi possivel carregar agenda.");
 }
@@ -179,7 +179,7 @@ async function loadPedidos(profile) {
   return fetchRows(query, "Nao foi possivel carregar pedidos.");
 }
 
-async function loadEntregasToday(profile, start, end) {
+async function loadEntregasToday(profile, start, end, visibleEmployeeIds) {
   let query = supabaseClient
     .from("entregas")
     .select("id, pedido_id, cliente_id, local_entrega_id, motorista_id, caminhao_id, quantidade_entregue_litros, valor_recebido, status, created_at")
@@ -189,9 +189,7 @@ async function loadEntregasToday(profile, start, end) {
     .order("created_at", { ascending: false })
     .limit(200);
 
-  if (isDriverEmployee(profile)) {
-    query = query.eq("motorista_id", profile.id);
-  }
+  query = applyEmployeeScope(query, "motorista_id", visibleEmployeeIds);
 
   return fetchRows(query, "Nao foi possivel carregar entregas.");
 }
@@ -290,10 +288,15 @@ function getNextDeliveries(data) {
 
 function buildAlerts(profile, data) {
   const alerts = [];
+  const queueSummary = getQueueSummary();
   const pendingOrders = data.pedidos.filter((pedido) => pendingOrderStatuses.includes(pedido.status)).length;
   const unassignedToday = data.agendaToday.filter((item) => !item.motorista_id || !item.caminhao_id).length;
   const unavailableTrucks = data.caminhoes.filter((truck) => truck.ativo && ["manutencao", "inativo"].includes(truck.status)).length;
   const overduePayments = data.pagamentos.filter((payment) => payment.status === "vencido").length;
+
+  if (queueSummary.total > 0) {
+    alerts.push(`${queueSummary.total} alteracao${queueSummary.total === 1 ? "" : "es"} aguardando sincronizacao${queueSummary.failed ? `, ${queueSummary.failed} com erro` : ""}.`);
+  }
 
   if (pendingOrders > 0) {
     alerts.push(`${pendingOrders} pedido${pendingOrders === 1 ? "" : "s"} aguardando confirmacao.`);

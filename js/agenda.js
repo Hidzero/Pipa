@@ -4,7 +4,9 @@ import { bindPagination, getPageItems, normalizePage, renderPagination } from ".
 import { canEditOrderFinancials, canManageSchedule } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
+import { applyEmployeeScope, employeeIdInScope, filterByEmployeeScope, loadVisibleEmployeeIds } from "./team-scope.js";
 import { showToast } from "./ui.js";
+import { validateDateInput, validateOptionalDateInput } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -23,6 +25,7 @@ const scheduleState = {
   motoristaFilter: "",
   caminhaoFilter: "",
   statusFilter: "",
+  visibleEmployeeIds: null,
   isLoading: false
 };
 
@@ -59,6 +62,7 @@ export async function renderAgendaPage() {
     return;
   }
 
+  scheduleState.visibleEmployeeIds = await loadVisibleEmployeeIds();
   renderShell(canWriteSchedule());
   bindShellEvents();
   await Promise.all([loadCompanyContext(), loadClientes(), loadLocais(), loadMotoristas(), loadCaminhoes(), loadPedidos()]);
@@ -233,7 +237,7 @@ async function loadMotoristas() {
     return;
   }
 
-  scheduleState.motoristas = data || [];
+  scheduleState.motoristas = filterByEmployeeScope(data || [], scheduleState.visibleEmployeeIds, "id");
 }
 
 async function loadCaminhoes() {
@@ -279,7 +283,7 @@ async function loadAgenda() {
   updateCountLabel("Carregando...");
   updatePeriodLabel(range);
 
-  const { data, error } = await supabaseClient
+  let query = supabaseClient
     .from("agenda_entregas")
     .select("id, pedido_id, motorista_id, caminhao_id, data_inicio, data_fim, ordem, observacoes, created_at")
     .eq("empresa_id", profile.empresa_id)
@@ -287,6 +291,10 @@ async function loadAgenda() {
     .lt("data_inicio", range.end.toISOString())
     .order("data_inicio", { ascending: true })
     .order("ordem", { ascending: true });
+
+  query = applyEmployeeScope(query, "motorista_id", scheduleState.visibleEmployeeIds);
+
+  const { data, error } = await query;
 
   scheduleState.isLoading = false;
 
@@ -499,6 +507,11 @@ async function saveSchedule(formData, existingItem = {}) {
 
   if (payload.data_fim && new Date(payload.data_fim) < new Date(payload.data_inicio)) {
     showToast("A data final nao pode ser anterior ao inicio.");
+    return;
+  }
+
+  if (!employeeIdInScope(payload.motorista_id, scheduleState.visibleEmployeeIds)) {
+    showToast("Selecione um motorista dentro da sua equipe.");
     return;
   }
 
@@ -804,16 +817,21 @@ function optionalText(formData, field) {
 }
 
 function requiredDateTime(formData, field, message) {
-  const value = optionalDateTime(formData, field);
-  if (!value) {
+  const validation = validateDateInput(formData.get(field), message);
+  if (!validation.ok) {
     showToast(message);
+    return null;
   }
-  return value;
+  return new Date(validation.value).toISOString();
 }
 
 function optionalDateTime(formData, field) {
-  const value = optionalText(formData, field);
-  return value ? new Date(value).toISOString() : null;
+  const validation = validateOptionalDateInput(formData.get(field));
+  if (!validation.ok) {
+    showToast(validation.message);
+    return null;
+  }
+  return validation.value ? new Date(validation.value).toISOString() : null;
 }
 
 function positiveInteger(formData, field, message) {

@@ -15,6 +15,7 @@ const auditState = {
   searchTerm: "",
   tableFilter: "",
   actionFilter: "",
+  actorFilter: "",
   isLoading: false
 };
 
@@ -32,7 +33,8 @@ const tableLabels = {
   combustiveis: "Combustivel",
   despesas: "Despesas",
   caminhao_motoristas: "Motorista x caminhao",
-  supervisor_funcionarios: "Supervisor x equipe"
+  supervisor_funcionarios: "Supervisor x equipe",
+  status_historico: "Historico de status"
 };
 
 const actionLabels = {
@@ -61,9 +63,9 @@ export async function renderAuditoriaPage() {
     return;
   }
 
+  await loadActors();
   renderShell();
   bindShellEvents();
-  await loadActors();
   await loadAuditLogs();
 }
 
@@ -89,8 +91,14 @@ function renderShell() {
           </div>
           ${selectField("audit-table-filter", "Tabela", auditState.tableFilter, getTableOptions())}
           ${selectField("audit-action-filter", "Acao", auditState.actionFilter, getActionOptions())}
+          ${selectField("audit-actor-filter", "Usuario", auditState.actorFilter, getActorOptions())}
           <button class="ghost-button compact-button" type="button" id="refresh-audit-button">Atualizar</button>
         </div>
+      </section>
+
+      <section class="panel">
+        <h2 class="panel-title">Resumo da auditoria</h2>
+        <div id="audit-summary" class="empty-state">Carregando resumo...</div>
       </section>
 
       <section class="resource-layout">
@@ -129,6 +137,12 @@ function bindShellEvents() {
 
   document.querySelector("#audit-action-filter")?.addEventListener("change", (event) => {
     auditState.actionFilter = event.target.value;
+    auditState.currentPage = 1;
+    renderAuditList();
+  });
+
+  document.querySelector("#audit-actor-filter")?.addEventListener("change", (event) => {
+    auditState.actorFilter = event.target.value;
     auditState.currentPage = 1;
     renderAuditList();
   });
@@ -185,6 +199,7 @@ async function loadAuditLogs() {
 
   renderAuditList();
   renderSelectedAuditLog();
+  renderAuditSummary();
 }
 
 function renderAuditList() {
@@ -233,6 +248,8 @@ function renderAuditList() {
     auditState.currentPage = page;
     renderAuditList();
   });
+
+  renderAuditSummary();
 }
 
 function renderSelectedAuditLog() {
@@ -264,6 +281,7 @@ function renderSelectedAuditLog() {
 
       <dl class="details-list">
         <div><dt>Usuario</dt><dd>${escapeHtml(getActorName(log.actor_id))}</dd></div>
+        <div><dt>E-mail do usuario</dt><dd>${escapeHtml(getActorEmail(log.actor_id))}</dd></div>
         <div><dt>Tabela</dt><dd>${escapeHtml(log.table_name)}</dd></div>
         <div><dt>Registro</dt><dd>${escapeHtml(log.record_id || "-")}</dd></div>
         <div><dt>Campos alterados</dt><dd>${escapeHtml(formatChangedFields(log.changed_fields))}</dd></div>
@@ -303,16 +321,42 @@ function getFilteredLogs() {
   return auditState.logs.filter((log) => {
     const matchesTable = !auditState.tableFilter || log.table_name === auditState.tableFilter;
     const matchesAction = !auditState.actionFilter || log.action === auditState.actionFilter;
+    const matchesActor = !auditState.actorFilter || log.actor_id === auditState.actorFilter;
     const matchesTerm = !term || [
       log.table_name,
       log.record_id,
       log.action,
       getActorName(log.actor_id),
+      getActorEmail(log.actor_id),
       formatChangedFields(log.changed_fields)
     ].some((value) => normalize(value).includes(term));
 
-    return matchesTable && matchesAction && matchesTerm;
+    return matchesTable && matchesAction && matchesActor && matchesTerm;
   });
+}
+
+function renderAuditSummary() {
+  const container = document.querySelector("#audit-summary");
+  if (!container) {
+    return;
+  }
+
+  const logs = getFilteredLogs();
+  if (!logs.length) {
+    container.className = "empty-state";
+    container.innerHTML = "Nenhum registro para resumir.";
+    return;
+  }
+
+  container.className = "audit-summary-grid";
+  container.innerHTML = `
+    ${summaryCard("Registros", logs.length)}
+    ${summaryCard("Usuarios", countUnique(logs.map((log) => log.actor_id).filter(Boolean)))}
+    ${summaryCard("Criacoes", logs.filter((log) => log.action === "insert").length)}
+    ${summaryCard("Alteracoes", logs.filter((log) => log.action === "update").length)}
+    ${summaryList("Tabelas mais alteradas", countBy(logs, (log) => formatTableName(log.table_name)))}
+    ${summaryList("Usuarios mais ativos", countBy(logs, (log) => getActorName(log.actor_id)))}
+  `;
 }
 
 function getSelectedLog() {
@@ -334,6 +378,13 @@ function getActionOptions() {
   ];
 }
 
+function getActorOptions() {
+  return [
+    ["", "Todos os usuarios"],
+    ...auditState.actors.map((actor) => [actor.id, actor.nome || actor.email || actor.id])
+  ];
+}
+
 function getActorName(actorId) {
   if (!actorId) {
     return "Sistema";
@@ -341,6 +392,50 @@ function getActorName(actorId) {
 
   const actor = auditState.actors.find((item) => item.id === actorId);
   return actor ? actor.nome : actorId;
+}
+
+function getActorEmail(actorId) {
+  if (!actorId) {
+    return "-";
+  }
+
+  return auditState.actors.find((item) => item.id === actorId)?.email || "-";
+}
+
+function summaryCard(label, value) {
+  return `
+    <article class="metric audit-summary-card">
+      <span>${escapeHtml(label)}</span>
+      <strong>${escapeHtml(value)}</strong>
+    </article>
+  `;
+}
+
+function summaryList(title, rows) {
+  const entries = Object.entries(rows).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  return `
+    <article class="audit-summary-card audit-summary-list">
+      <strong>${escapeHtml(title)}</strong>
+      ${entries.map(([label, value]) => `
+        <div>
+          <span>${escapeHtml(label)}</span>
+          <b>${escapeHtml(value)}</b>
+        </div>
+      `).join("")}
+    </article>
+  `;
+}
+
+function countBy(items, getter) {
+  return items.reduce((accumulator, item) => {
+    const key = getter(item) || "Nao informado";
+    accumulator[key] = (accumulator[key] || 0) + 1;
+    return accumulator;
+  }, {});
+}
+
+function countUnique(values) {
+  return new Set(values).size;
 }
 
 function formatTableName(tableName) {

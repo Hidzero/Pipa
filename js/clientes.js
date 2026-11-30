@@ -1,10 +1,12 @@
 import { buildWhatsAppAnchor, loadCompanyContext } from "./empresa.js";
+import { loadClientHistory, renderTimeline } from "./historico.js";
 import { enqueueSupabaseMutation, renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canDeactivateCustomers, canManageCustomers } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
 import { showToast } from "./ui.js";
+import { validateBrazilianPhone, validateCpfCnpj } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -263,6 +265,16 @@ async function renderSelectedClient() {
         <div class="empty-state">Carregando locais...</div>
       </div>
     </section>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2 class="panel-title">Historico do cliente</h2>
+          <p class="field-hint">Pedidos, agendamentos, entregas, pagamentos e mudancas de status.</p>
+        </div>
+      </div>
+      <div id="client-history" class="empty-state">Carregando historico...</div>
+    </section>
   `;
 
   document.querySelector("#edit-client-button")?.addEventListener("click", () => {
@@ -280,6 +292,22 @@ async function renderSelectedClient() {
   });
 
   await loadLocais(cliente.id);
+  await renderClientHistory(cliente.id);
+}
+
+async function renderClientHistory(clienteId) {
+  const container = document.querySelector("#client-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadClientHistory(clienteId);
+  if (customerState.selectedClientId !== clienteId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para este cliente.");
 }
 
 async function loadLocais(clienteId) {
@@ -463,10 +491,18 @@ async function saveCliente(formData, existingCliente = {}) {
   }
 
   const profile = getCurrentProfile();
+  const telefone = validateBrazilianPhone(formData.get("telefone"));
+  const cpfCnpj = validateCpfCnpj(formData.get("cpf_cnpj"));
+
+  if (!telefone.ok || !cpfCnpj.ok) {
+    showToast(telefone.message || cpfCnpj.message);
+    return;
+  }
+
   const payload = {
     nome: requiredText(formData, "nome", "Informe o nome do cliente."),
-    telefone: optionalText(formData, "telefone"),
-    cpf_cnpj: optionalText(formData, "cpf_cnpj"),
+    telefone: telefone.value,
+    cpf_cnpj: cpfCnpj.value,
     email: optionalText(formData, "email"),
     tipo: String(formData.get("tipo") || "pessoa_fisica"),
     endereco: optionalText(formData, "endereco"),

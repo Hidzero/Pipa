@@ -1,10 +1,12 @@
-import { buildMessage, buildWhatsAppAnchor, getReceiptCompanyData, loadCompanyContext } from "./empresa.js";
+import { buildMessage, buildWhatsAppAnchor, getActivePaymentMethodOptions, getCompanyPreferences, getReceiptCompanyData, loadCompanyContext } from "./empresa.js";
+import { loadPaymentHistory, recordStatusHistory, renderTimeline } from "./historico.js";
 import { enqueueSupabaseMutation, renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canManageFinance } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
 import { showToast } from "./ui.js";
+import { validateDateInput, validateOptionalDateInput } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -334,7 +336,7 @@ async function loadRecibos() {
   const profile = getCurrentProfile();
   const { data, error } = await supabaseClient
     .from("recibos")
-    .select("id, numero_recibo, entrega_id, pagamento_id, pdf_path, status, created_at")
+    .select("id, numero_recibo, entrega_id, pagamento_id, pdf_path, status, compartilhado_whatsapp_em, created_at")
     .eq("empresa_id", profile.empresa_id)
     .order("created_at", { ascending: false });
 
@@ -506,6 +508,8 @@ function renderSelectedPayment() {
         <span class="status-pill ${getPaymentStatusClass(payment.status)}">${formatPaymentStatus(payment.status)}</span>
       </div>
 
+      ${buildReceiptSummary(receipt, entrega)}
+
       <dl class="details-list">
         <div><dt>Cliente</dt><dd>${escapeHtml(cliente?.nome || "-")}</dd></div>
         <div><dt>Telefone</dt><dd>${escapeHtml(cliente?.telefone || "-")}</dd></div>
@@ -516,19 +520,35 @@ function renderSelectedPayment() {
         <div><dt>Forma de pagamento</dt><dd>${formatPaymentMethod(payment.forma_pagamento)}</dd></div>
         <div><dt>Vencimento</dt><dd>${formatDate(payment.data_vencimento)}</dd></div>
         <div><dt>Pagamento</dt><dd>${formatDate(payment.data_pagamento)}</dd></div>
-        <div><dt>Comprovante</dt><dd>${escapeHtml(payment.comprovante_path || "-")}</dd></div>
+        <div><dt>Comprovante</dt><dd>${payment.comprovante_path ? "Arquivo salvo" : "-"}</dd></div>
         <div><dt>Recibo</dt><dd>${receipt ? `Numero ${receipt.numero_recibo || "-"}` : "-"}</dd></div>
         <div><dt>Observacoes</dt><dd>${escapeHtml(payment.observacoes || "-")}</dd></div>
         ${payment.motivo_cancelamento ? `<div><dt>Motivo do cancelamento</dt><dd>${escapeHtml(payment.motivo_cancelamento)}</dd></div>` : ""}
       </dl>
 
+      ${buildPaymentStatusNotice(payment)}
+
       <div class="button-row">
-        ${canWrite ? `<button class="ghost-button compact-button" type="button" id="edit-payment-button">Editar</button>` : ""}
+        ${canWrite && payment.status !== "cancelado" ? `<button class="ghost-button compact-button" type="button" id="edit-payment-button">Editar</button>` : ""}
         ${canWrite && payment.status !== "cancelado" ? `<button class="ghost-button compact-button danger-text" type="button" id="cancel-payment-button">Cancelar pagamento</button>` : ""}
-        ${canGenerateReceipt ? `<button class="button compact-button" type="button" id="generate-receipt-button">Gerar recibo PDF</button>` : ""}
+        ${buildProofActions(payment.comprovante_path, "payment")}
+        ${buildChargeButton(cliente, payment, entrega, local)}
+        ${canGenerateReceipt ? `<button class="button compact-button" type="button" id="generate-receipt-button">${receipt?.pdf_path ? "Atualizar recibo PDF" : "Gerar recibo PDF"}</button>` : ""}
+        ${receipt?.pdf_path ? `<button class="ghost-button compact-button" type="button" id="open-receipt-button">Abrir recibo</button>` : ""}
         ${receipt?.pdf_path ? `<button class="ghost-button compact-button" type="button" id="download-receipt-button">Baixar recibo</button>` : ""}
+        ${receipt?.pdf_path ? `<button class="ghost-button compact-button" type="button" id="print-receipt-button">Imprimir recibo</button>` : ""}
         ${buildWhatsAppReceiptLink(cliente, payment, entrega, local, receipt)}
       </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2 class="panel-title">Historico do pagamento</h2>
+          <p class="field-hint">Status, comprovante, recibo e alteracoes registradas.</p>
+        </div>
+      </div>
+      <div id="payment-history" class="empty-state">Carregando historico...</div>
     </section>
   `;
 
@@ -542,6 +562,12 @@ function renderSelectedPayment() {
     await cancelPayment(payment);
   });
 
+  document.querySelector("#charge-payment-button")?.addEventListener("click", async () => {
+    await sendChargeMessage(cliente, payment, entrega, local);
+  });
+
+  bindProofButtons();
+
   document.querySelector("#generate-receipt-button")?.addEventListener("click", async () => {
     await generateReceipt(payment);
   });
@@ -550,9 +576,34 @@ function renderSelectedPayment() {
     await downloadReceipt(receipt);
   });
 
+  document.querySelector("#open-receipt-button")?.addEventListener("click", async () => {
+    await openReceipt(receipt);
+  });
+
+  document.querySelector("#print-receipt-button")?.addEventListener("click", async () => {
+    await printReceipt(receipt);
+  });
+
   document.querySelector("#share-receipt-button")?.addEventListener("click", async () => {
     await shareReceipt(receipt, cliente, payment, entrega, local);
   });
+
+  renderPaymentTimeline(payment.id);
+}
+
+async function renderPaymentTimeline(paymentId) {
+  const container = document.querySelector("#payment-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadPaymentHistory(paymentId);
+  if (financeState.selectedPaymentId !== paymentId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para este pagamento.");
 }
 
 function renderPaymentForm() {
@@ -579,10 +630,10 @@ function renderPaymentForm() {
           ${selectField("source", "Pedido ou entrega", selectedSource, getSourceOptions())}
           ${inputField("valor_total", "Valor total", payment?.valor_total ?? totals.valorTotal, "number", true, "0.01")}
           ${inputField("valor_pago", "Valor pago", payment?.valor_pago ?? totals.valorPago, "number", true, "0.01")}
-          ${selectField("forma_pagamento", "Forma de pagamento", payment?.forma_pagamento || totals.formaPagamento || "", paymentMethods)}
+          ${selectField("forma_pagamento", "Forma de pagamento", payment?.forma_pagamento || totals.formaPagamento || "", getPaymentOptions(payment?.forma_pagamento || totals.formaPagamento))}
           ${inputField("data_vencimento", "Data de vencimento", payment?.data_vencimento || toInputDate(new Date()), "date")}
           ${inputField("data_pagamento", "Data do pagamento", payment?.data_pagamento || "", "date")}
-          ${selectField("status", "Status", selectedStatus, paymentStatuses)}
+          ${selectField("status", "Status", selectedStatus, getPaymentFormStatusOptions())}
           <div class="field">
             <label for="comprovante">Comprovante</label>
             <input id="comprovante" name="comprovante" type="file" accept="image/jpeg,image/png,image/webp,application/pdf">
@@ -607,7 +658,12 @@ function renderPaymentForm() {
     document.querySelector("#valor_total").value = nextTotals.valorTotal;
     document.querySelector("#valor_pago").value = nextTotals.valorPago;
     document.querySelector("#forma_pagamento").value = nextTotals.formaPagamento || "";
-    document.querySelector("#status").value = derivePaymentStatus(nextTotals.valorTotal, nextTotals.valorPago, document.querySelector("#data_vencimento")?.value);
+    syncPaymentStatusFields();
+  });
+
+  ["#valor_total", "#valor_pago", "#data_vencimento", "#data_pagamento"].forEach((selector) => {
+    document.querySelector(selector)?.addEventListener("input", syncPaymentStatusFields);
+    document.querySelector(selector)?.addEventListener("change", syncPaymentStatusFields);
   });
 
   document.querySelector("#payment-form")?.addEventListener("submit", async (event) => {
@@ -619,6 +675,11 @@ function renderPaymentForm() {
 async function savePayment(formData, existingPayment = {}) {
   if (!canWriteFinance()) {
     showToast("Seu usuario nao possui permissao para salvar pagamentos.");
+    return;
+  }
+
+  if (existingPayment?.status === "cancelado") {
+    showToast("Pagamento cancelado nao pode ser editado.");
     return;
   }
 
@@ -634,7 +695,19 @@ async function savePayment(formData, existingPayment = {}) {
     return;
   }
 
-  const status = String(formData.get("status") || derivePaymentStatus(valorTotal, valorPago, optionalText(formData, "data_vencimento")));
+  if (valorTotal > 0 && valorPago > valorTotal) {
+    showToast("O valor pago nao pode ser maior que o valor total.");
+    return;
+  }
+
+  const dueDate = validateOptionalDateInput(formData.get("data_vencimento"), "Informe uma data de vencimento valida.");
+  const paidDate = validateOptionalDateInput(formData.get("data_pagamento"), "Informe uma data de pagamento valida.");
+  if (!dueDate.ok || !paidDate.ok) {
+    showToast(dueDate.message || paidDate.message);
+    return;
+  }
+
+  const status = derivePaymentStatus(valorTotal, valorPago, dueDate.value);
   const basePayload = {
     pedido_id: source.pedidoId,
     entrega_id: source.entregaId,
@@ -642,8 +715,8 @@ async function savePayment(formData, existingPayment = {}) {
     valor_total: valorTotal,
     valor_pago: valorPago,
     forma_pagamento: optionalText(formData, "forma_pagamento"),
-    data_vencimento: optionalText(formData, "data_vencimento"),
-    data_pagamento: optionalText(formData, "data_pagamento"),
+    data_vencimento: dueDate.value,
+    data_pagamento: paidDate.value,
     status,
     observacoes: optionalText(formData, "observacoes"),
     updated_by: profile.id
@@ -695,6 +768,15 @@ async function savePayment(formData, existingPayment = {}) {
   }
 
   showToast(isEdit ? "Pagamento atualizado." : "Pagamento cadastrado.");
+  if (!isEdit || existingPayment.status !== status) {
+    await recordStatusHistory({
+      entidadeTipo: "pagamento",
+      entidadeId: data.id,
+      statusAnterior: isEdit ? existingPayment.status : null,
+      statusNovo: status,
+      observacao: isEdit ? "Status financeiro atualizado." : "Pagamento cadastrado."
+    });
+  }
   financeState.formMode = null;
   document.querySelector("#payment-form-container").innerHTML = "";
   await loadPagamentos();
@@ -728,6 +810,144 @@ function warnOfflineFile(formData, message) {
   }
 }
 
+function syncPaymentStatusFields() {
+  const totalInput = document.querySelector("#valor_total");
+  const paidInput = document.querySelector("#valor_pago");
+  const dueInput = document.querySelector("#data_vencimento");
+  const paidAtInput = document.querySelector("#data_pagamento");
+  const statusInput = document.querySelector("#status");
+
+  if (!totalInput || !paidInput || !statusInput) {
+    return;
+  }
+
+  const total = Number(String(totalInput.value || "0").replace(",", "."));
+  const paid = Number(String(paidInput.value || "0").replace(",", "."));
+  const status = derivePaymentStatus(total, paid, dueInput?.value);
+  statusInput.value = status;
+
+  if (paid > 0 && !paidAtInput?.value) {
+    paidAtInput.value = toInputDate(new Date());
+  }
+}
+
+function buildPaymentStatusNotice(payment) {
+  if (payment.status === "cancelado") {
+    return `<div class="alert-item sync-notice">Pagamento cancelado. O registro foi mantido no historico financeiro.</div>`;
+  }
+
+  if (payment.status === "vencido") {
+    return `<div class="alert-item sync-notice">Pagamento vencido com ${formatCurrency(payment.valor_pendente)} em aberto.</div>`;
+  }
+
+  if (payment.status === "parcial") {
+    return `<div class="alert-item sync-notice">Pagamento parcial. Falta receber ${formatCurrency(payment.valor_pendente)}.</div>`;
+  }
+
+  return "";
+}
+
+function buildChargeButton(cliente, payment, entrega, local) {
+  if (!["pendente", "parcial", "vencido"].includes(payment.status)) {
+    return "";
+  }
+
+  if (!onlyDigits(cliente?.telefone)) {
+    return `<span class="ghost-button compact-button disabled-link">Sem WhatsApp</span>`;
+  }
+
+  return `<button class="ghost-button compact-button" type="button" id="charge-payment-button">Cobrar WhatsApp</button>`;
+}
+
+async function sendChargeMessage(cliente, payment, entrega, local) {
+  const digits = onlyDigits(cliente?.telefone);
+  if (!digits) {
+    showToast("Cliente sem telefone para WhatsApp.");
+    return;
+  }
+
+  const phoneNumber = digits.startsWith("55") ? digits : `55${digits}`;
+  const text = buildMessage("cobranca", {
+    cliente: cliente?.nome || "cliente",
+    valor: formatCurrency(payment.valor_pendente || payment.valor_total),
+    valor_total: formatCurrency(payment.valor_total),
+    valor_pago: formatCurrency(payment.valor_pago),
+    pagamento: formatPaymentStatus(payment.status),
+    endereco: local?.endereco || "-",
+    data: formatDate(payment.data_vencimento || payment.created_at),
+    motorista: getDriverName(entrega?.motorista_id) || "-",
+    numero_entrega: entrega?.numero_entrega || "-"
+  });
+
+  window.open(`https://wa.me/${phoneNumber}?text=${encodeURIComponent(text)}`, "_blank", "noopener");
+}
+
+function buildProofActions(path, key) {
+  if (!path) {
+    return "";
+  }
+
+  return `
+    <button class="ghost-button compact-button" type="button" data-proof-open="${escapeAttribute(path)}">Abrir comprovante</button>
+    <button class="ghost-button compact-button" type="button" data-proof-download="${escapeAttribute(path)}" data-proof-key="${escapeAttribute(key)}">Baixar comprovante</button>
+  `;
+}
+
+function bindProofButtons(root = document) {
+  root.querySelectorAll("[data-proof-open]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      await openProof(button.dataset.proofOpen);
+    });
+  });
+
+  root.querySelectorAll("[data-proof-download]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      await downloadProof(button.dataset.proofDownload, button.dataset.proofKey || "comprovante");
+    });
+  });
+}
+
+async function openProof(path) {
+  const url = await getProofSignedUrl(path);
+  if (url) {
+    window.open(url, "_blank", "noopener");
+  }
+}
+
+async function downloadProof(path, key = "comprovante") {
+  if (!path) {
+    return;
+  }
+
+  const { data, error } = await supabaseClient.storage
+    .from("comprovantes")
+    .download(path);
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel baixar o comprovante.");
+    return;
+  }
+
+  downloadBlob(data, `${key}-${Date.now()}.${getFileExtension(path, data.type)}`);
+}
+
+async function getProofSignedUrl(path) {
+  if (!path) {
+    return "";
+  }
+
+  const { data, error } = await supabaseClient.storage
+    .from("comprovantes")
+    .createSignedUrl(path, 60 * 60);
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel abrir o comprovante.");
+    return "";
+  }
+
+  return data?.signedUrl || "";
+}
+
 async function cancelPayment(payment) {
   if (!canWriteFinance()) {
     showToast("Seu usuario nao possui permissao para cancelar pagamentos.");
@@ -757,6 +977,13 @@ async function cancelPayment(payment) {
   }
 
   showToast("Pagamento cancelado.");
+  await recordStatusHistory({
+    entidadeTipo: "pagamento",
+    entidadeId: payment.id,
+    statusAnterior: payment.status,
+    statusNovo: "cancelado",
+    observacao: reason.trim() || "Cancelado pelo usuario"
+  });
   await loadPagamentos();
 }
 
@@ -880,15 +1107,16 @@ function renderFuelList() {
           <div><dt>Quilometragem</dt><dd>${Number(fuel.quilometragem || 0).toLocaleString("pt-BR")} km</dd></div>
           <div><dt>Valor por litro</dt><dd>${formatCurrency(fuel.valor_litro)}</dd></div>
           <div><dt>Posto</dt><dd>${escapeHtml(fuel.posto || "-")}</dd></div>
-          <div><dt>Comprovante</dt><dd>${escapeHtml(fuel.comprovante_path || "-")}</dd></div>
+          <div><dt>Comprovante</dt><dd>${fuel.comprovante_path ? "Arquivo salvo" : "-"}</dd></div>
           ${fuel.motivo_cancelamento ? `<div><dt>Motivo</dt><dd>${escapeHtml(fuel.motivo_cancelamento)}</dd></div>` : ""}
         </dl>
-        ${canWriteFinance() ? `
-          <div class="inline-actions">
+        <div class="inline-actions">
+          ${buildProofActions(fuel.comprovante_path, "abastecimento")}
+          ${canWriteFinance() ? `
             <button class="ghost-button compact-button" type="button" data-fuel-edit="${fuel.id}">Editar</button>
             ${fuel.status !== "cancelado" ? `<button class="ghost-button compact-button danger-text" type="button" data-fuel-cancel="${fuel.id}">Cancelar</button>` : ""}
-          </div>
-        ` : ""}
+          ` : ""}
+        </div>
       </article>
     `;
   }).join("") + renderPagination(items.length, financeState.fuelPage);
@@ -905,6 +1133,8 @@ function renderFuelList() {
       await cancelFuel(button.dataset.fuelCancel);
     });
   });
+
+  bindProofButtons(list);
 
   bindPagination(list, (page) => {
     financeState.fuelPage = page;
@@ -942,15 +1172,16 @@ function renderExpenseList() {
         <dl class="details-list compact-details">
           <div><dt>Caminhao</dt><dd>${escapeHtml(truck ? `${truck.nome} · ${truck.placa}` : "-")}</dd></div>
           <div><dt>Descricao</dt><dd>${escapeHtml(expense.descricao || "-")}</dd></div>
-          <div><dt>Comprovante</dt><dd>${escapeHtml(expense.comprovante_path || "-")}</dd></div>
+          <div><dt>Comprovante</dt><dd>${expense.comprovante_path ? "Arquivo salvo" : "-"}</dd></div>
           ${expense.motivo_cancelamento ? `<div><dt>Motivo</dt><dd>${escapeHtml(expense.motivo_cancelamento)}</dd></div>` : ""}
         </dl>
-        ${canWriteFinance() ? `
-          <div class="inline-actions">
+        <div class="inline-actions">
+          ${buildProofActions(expense.comprovante_path, "despesa")}
+          ${canWriteFinance() ? `
             <button class="ghost-button compact-button" type="button" data-expense-edit="${expense.id}">Editar</button>
             ${expense.status !== "cancelado" ? `<button class="ghost-button compact-button danger-text" type="button" data-expense-cancel="${expense.id}">Cancelar</button>` : ""}
-          </div>
-        ` : ""}
+          ` : ""}
+        </div>
       </article>
     `;
   }).join("") + renderPagination(items.length, financeState.expensePage);
@@ -968,6 +1199,8 @@ function renderExpenseList() {
     });
   });
 
+  bindProofButtons(list);
+
   bindPagination(list, (page) => {
     financeState.expensePage = page;
     renderExpenseList();
@@ -984,14 +1217,18 @@ async function saveFuel(formData, existingFuel = {}) {
   const quilometragem = nonNegativeNumber(formData, "fuel_quilometragem", "Informe uma quilometragem valida.");
   const litros = positiveNumber(formData, "fuel_litros", "Informe a quantidade de litros.");
   const valorLitro = nonNegativeNumber(formData, "fuel_valor_litro", "Informe um valor por litro valido.");
+  const dataAbastecimento = validateDateInput(formData.get("fuel_data"), "Informe a data do abastecimento.");
 
-  if (quilometragem === null || litros === null || valorLitro === null) {
+  if (quilometragem === null || litros === null || valorLitro === null || !dataAbastecimento.ok) {
+    if (!dataAbastecimento.ok) {
+      showToast(dataAbastecimento.message);
+    }
     return;
   }
 
   const payload = {
     caminhao_id: requiredText(formData, "fuel_caminhao_id", "Selecione um caminhao."),
-    data: requiredText(formData, "fuel_data", "Informe a data."),
+    data: dataAbastecimento.value,
     quilometragem,
     litros,
     valor_litro: valorLitro,
@@ -1063,13 +1300,17 @@ async function saveExpense(formData, existingExpense = {}) {
 
   const profile = getCurrentProfile();
   const valor = nonNegativeNumber(formData, "expense_valor", "Informe um valor valido.");
-  if (valor === null) {
+  const dataDespesa = validateDateInput(formData.get("expense_data"), "Informe a data da despesa.");
+  if (valor === null || !dataDespesa.ok) {
+    if (!dataDespesa.ok) {
+      showToast(dataDespesa.message);
+    }
     return;
   }
 
   const payload = {
     categoria: requiredText(formData, "expense_categoria", "Informe a categoria."),
-    data: requiredText(formData, "expense_data", "Informe a data."),
+    data: dataDespesa.value,
     valor,
     caminhao_id: optionalText(formData, "expense_caminhao_id"),
     descricao: optionalText(formData, "expense_descricao"),
@@ -1181,6 +1422,13 @@ async function cancelRecord(table, id, label) {
   }
 
   showToast(`${capitalize(label)} cancelado.`);
+  await recordStatusHistory({
+    entidadeTipo: table,
+    entidadeId: id,
+    statusAnterior: "ativo",
+    statusNovo: "cancelado",
+    observacao: reason.trim() || "Cancelado pelo usuario"
+  });
 }
 
 async function generateReceipt(payment) {
@@ -1199,23 +1447,14 @@ async function generateReceipt(payment) {
   const cliente = getCliente(payment.cliente_id);
   const local = getLocal(entrega.local_entrega_id);
   const pedido = getPedido(entrega.pedido_id || payment.pedido_id);
-  const receiptData = {
-    empresa: getReceiptCompanyData(),
-    numeroEntrega: entrega.numero_entrega || entrega.id.slice(0, 8),
-    cliente: cliente?.nome || "Cliente",
-    endereco: local?.endereco || "-",
-    data: formatDate(entrega.created_at),
-    quantidade: formatLiters(entrega.quantidade_entregue_litros || pedido?.quantidade_solicitada_litros),
-    valorTotal: formatCurrency(payment.valor_total),
-    valorPago: formatCurrency(payment.valor_pago),
-    formaPagamento: formatPaymentMethod(payment.forma_pagamento),
-    motorista: getDriverName(entrega.motorista_id) || "-",
-    status: formatPaymentStatus(payment.status),
-    observacao: getReceiptCompanyData().textoRecibo
-  };
+  const receiptRecord = await upsertReceiptRecord(payment, entrega, profile);
+  if (!receiptRecord) {
+    return;
+  }
 
+  const receiptData = buildReceiptData(payment, entrega, cliente, local, pedido, receiptRecord);
   const pdfBlob = createReceiptPdf(receiptData);
-  const path = `${profile.empresa_id}/recibos/recibo-${payment.id}-${Date.now()}.pdf`;
+  const path = `${profile.empresa_id}/recibos/recibo-${receiptRecord.numero_recibo || receiptRecord.id}-${Date.now()}.pdf`;
   const { error: uploadError } = await supabaseClient.storage
     .from("recibos")
     .upload(path, pdfBlob, { upsert: true, contentType: "application/pdf" });
@@ -1227,29 +1466,110 @@ async function generateReceipt(payment) {
 
   const { error } = await supabaseClient
     .from("recibos")
-    .upsert({
-      empresa_id: profile.empresa_id,
-      entrega_id: entrega.id,
-      pagamento_id: payment.id,
-      pdf_path: path,
-      status: "gerado",
-      created_by: profile.id,
-      updated_by: profile.id
-    }, { onConflict: "entrega_id" });
+    .update({ pdf_path: path, status: "gerado", updated_by: profile.id })
+    .eq("id", receiptRecord.id);
 
   if (error) {
     showToast(error.message || "Nao foi possivel registrar o recibo.");
     return;
   }
 
-  showToast("Recibo gerado.");
-  downloadBlob(pdfBlob, `recibo-entrega-${receiptData.numeroEntrega}.pdf`);
+  showToast(`Recibo #${receiptData.numeroRecibo} gerado.`);
+  if (getCompanyPreferences().baixar_recibo_automaticamente) {
+    downloadBlob(pdfBlob, `recibo-${receiptData.numeroRecibo}-entrega-${receiptData.numeroEntrega}.pdf`);
+  }
   await loadRecibos();
+  renderSelectedPayment();
+}
+
+async function upsertReceiptRecord(payment, entrega, profile) {
+  const { data, error } = await supabaseClient
+    .from("recibos")
+    .upsert({
+      empresa_id: profile.empresa_id,
+      entrega_id: entrega.id,
+      pagamento_id: payment.id,
+      status: "gerado",
+      created_by: profile.id,
+      updated_by: profile.id
+    }, { onConflict: "entrega_id" })
+    .select("id, numero_recibo, entrega_id, pagamento_id, pdf_path, status, created_at")
+    .single();
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel criar o numero do recibo.");
+    return null;
+  }
+
+  return data;
+}
+
+function buildReceiptData(payment, entrega, cliente, local, pedido, receipt) {
+  const company = getReceiptCompanyData();
+  return {
+    empresa: company,
+    numeroRecibo: receipt?.numero_recibo || receipt?.id?.slice(0, 8) || "-",
+    numeroEntrega: entrega.numero_entrega || entrega.id.slice(0, 8),
+    cliente: cliente?.nome || "Cliente",
+    documentoCliente: cliente?.cpf_cnpj || "",
+    telefoneCliente: cliente?.telefone || "",
+    endereco: local?.endereco || "-",
+    dataEntrega: formatDate(entrega.created_at),
+    dataPagamento: formatDate(payment.data_pagamento || payment.created_at),
+    quantidade: formatLiters(entrega.quantidade_entregue_litros || pedido?.quantidade_solicitada_litros),
+    valorTotal: formatCurrency(payment.valor_total),
+    valorPago: formatCurrency(payment.valor_pago),
+    valorPendente: formatCurrency(payment.valor_pendente),
+    formaPagamento: formatPaymentMethod(payment.forma_pagamento),
+    motorista: getDriverName(entrega.motorista_id) || "-",
+    status: formatPaymentStatus(payment.status),
+    observacao: company.textoRecibo
+  };
 }
 
 async function downloadReceipt(receipt) {
-  if (!receipt?.pdf_path) {
+  const blob = await getReceiptBlob(receipt);
+  if (!blob) {
     return;
+  }
+
+  downloadBlob(blob, `recibo-${receipt.numero_recibo || "entrega"}.pdf`);
+}
+
+async function openReceipt(receipt) {
+  const url = await getReceiptSignedUrl(receipt, 60 * 60);
+  if (!url) {
+    return;
+  }
+
+  window.open(url, "_blank", "noopener");
+}
+
+async function printReceipt(receipt) {
+  const blob = await getReceiptBlob(receipt);
+  if (!blob) {
+    return;
+  }
+
+  const url = URL.createObjectURL(blob);
+  const printWindow = window.open(url, "_blank", "noopener");
+  if (!printWindow) {
+    showToast("Nao foi possivel abrir a janela de impressao. O recibo sera baixado.");
+    downloadBlob(blob, `recibo-${receipt.numero_recibo || "entrega"}.pdf`);
+    URL.revokeObjectURL(url);
+    return;
+  }
+
+  window.setTimeout(() => {
+    printWindow.focus();
+    printWindow.print();
+    URL.revokeObjectURL(url);
+  }, 700);
+}
+
+async function getReceiptBlob(receipt) {
+  if (!receipt?.pdf_path) {
+    return null;
   }
 
   const { data, error } = await supabaseClient.storage
@@ -1258,10 +1578,27 @@ async function downloadReceipt(receipt) {
 
   if (error) {
     showToast(error.message || "Nao foi possivel baixar o recibo.");
-    return;
+    return null;
   }
 
-  downloadBlob(data, `recibo-${receipt.numero_recibo || "entrega"}.pdf`);
+  return data;
+}
+
+async function getReceiptSignedUrl(receipt, expiresIn = 60 * 60 * 24 * 7) {
+  if (!receipt?.pdf_path) {
+    return "";
+  }
+
+  const { data, error } = await supabaseClient.storage
+    .from("recibos")
+    .createSignedUrl(receipt.pdf_path, expiresIn);
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel gerar link do recibo.");
+    return "";
+  }
+
+  return data?.signedUrl || "";
 }
 
 async function shareReceipt(receipt, cliente, payment, entrega, local) {
@@ -1273,16 +1610,10 @@ async function shareReceipt(receipt, cliente, payment, entrega, local) {
 
   let receiptUrl = "";
   if (receipt?.pdf_path) {
-    const { data, error } = await supabaseClient.storage
-      .from("recibos")
-      .createSignedUrl(receipt.pdf_path, 60 * 60 * 24 * 7);
-
-    if (error) {
-      showToast(error.message || "Nao foi possivel gerar link do recibo.");
+    receiptUrl = await getReceiptSignedUrl(receipt, 60 * 60 * 24 * 7);
+    if (!receiptUrl) {
       return;
     }
-
-    receiptUrl = data?.signedUrl || "";
   }
 
   const phoneNumber = digits.startsWith("55") ? digits : `55${digits}`;
@@ -1295,6 +1626,8 @@ async function shareReceipt(receipt, cliente, payment, entrega, local) {
       .from("recibos")
       .update({ compartilhado_whatsapp_em: new Date().toISOString(), updated_by: getCurrentProfile().id })
       .eq("id", receipt.id);
+    await loadRecibos();
+    renderSelectedPayment();
   }
 }
 
@@ -1502,6 +1835,38 @@ function buildWhatsAppReceiptLink(cliente, payment, entrega, local, receipt) {
   return buildWhatsAppAnchor(cliente?.telefone, "recibo", getReceiptVariables(cliente, payment, entrega, local), "WhatsApp recibo");
 }
 
+function buildReceiptSummary(receipt, entrega) {
+  if (!entrega?.id) {
+    return "";
+  }
+
+  if (!receipt) {
+    return `
+      <section class="nested-panel receipt-summary">
+        <div class="panel-heading compact-heading">
+          <h3>Recibo</h3>
+          <span class="status-pill pending">Nao gerado</span>
+        </div>
+        <p class="field-hint">Gere o PDF para liberar download, impressao e compartilhamento.</p>
+      </section>
+    `;
+  }
+
+  return `
+    <section class="nested-panel receipt-summary">
+      <div class="panel-heading compact-heading">
+        <h3>Recibo #${escapeHtml(receipt.numero_recibo || "-")}</h3>
+        <span class="status-pill ${receipt.pdf_path ? "active" : "warning"}">${receipt.pdf_path ? "PDF pronto" : "Sem PDF"}</span>
+      </div>
+      <dl class="details-list">
+        <div><dt>Entrega</dt><dd>#${escapeHtml(entrega.numero_entrega || entrega.id.slice(0, 8))}</dd></div>
+        <div><dt>Gerado em</dt><dd>${formatDateTime(receipt.created_at)}</dd></div>
+        <div><dt>WhatsApp</dt><dd>${receipt.compartilhado_whatsapp_em ? `Compartilhado em ${formatDateTime(receipt.compartilhado_whatsapp_em)}` : "Ainda nao compartilhado"}</dd></div>
+      </dl>
+    </section>
+  `;
+}
+
 function getReceiptVariables(cliente, payment, entrega, local, reciboUrl = "") {
   return {
     cliente: cliente?.nome || "cliente",
@@ -1519,37 +1884,55 @@ function getReceiptVariables(cliente, payment, entrega, local, reciboUrl = "") {
 
 function createReceiptPdf(data) {
   const empresa = data.empresa || {};
-  const lines = [
-    empresa.nome || "RECIBO DE ENTREGA DE AGUA",
+  const contentLines = [];
+  let y = 790;
+
+  const addLine = (text, size = 11, gap = 18, x = 56) => {
+    contentLines.push(`BT /F1 ${size} Tf ${x} ${y} Td (${toPdfText(text)}) Tj ET`);
+    y -= gap;
+  };
+
+  const addWrapped = (label, value) => {
+    wrapPdfText(`${label}: ${value || "-"}`, 86).forEach((line) => addLine(line));
+  };
+
+  addLine(empresa.nome || "Pipa Entregas", 18, 24);
+  [
     empresa.documento ? `Documento: ${empresa.documento}` : "",
     empresa.telefone ? `Telefone/WhatsApp: ${empresa.telefone}` : "",
     empresa.email ? `E-mail: ${empresa.email}` : "",
-    empresa.endereco ? `Endereco: ${empresa.endereco}` : "",
-    "",
-    "RECIBO DE ENTREGA DE AGUA",
-    `Entrega: ${data.numeroEntrega}`,
-    `Cliente: ${data.cliente}`,
-    `Endereco: ${data.endereco}`,
-    `Data: ${data.data}`,
-    `Quantidade: ${data.quantidade}`,
-    `Valor total: ${data.valorTotal}`,
-    `Valor pago: ${data.valorPago}`,
-    `Forma de pagamento: ${data.formaPagamento}`,
-    `Motorista: ${data.motorista}`,
-    `Status do pagamento: ${data.status}`,
-    "",
-    data.observacao || "Documento gerado pelo app Pipa Entregas."
-  ].filter((line) => line !== "");
+    empresa.endereco ? `Endereco: ${empresa.endereco}` : ""
+  ].filter(Boolean).forEach((line) => addLine(line, 9, 14));
 
-  const content = [
-    "BT",
-    "/F1 18 Tf",
-    "56 780 Td",
-    `(${toPdfText(lines[0])}) Tj`,
-    "/F1 11 Tf",
-    ...lines.slice(1).flatMap((line) => ["0 -24 Td", `(${toPdfText(line)}) Tj`]),
-    "ET"
-  ].join("\n");
+  y -= 12;
+  addLine(`RECIBO #${data.numeroRecibo}`, 20, 26);
+  addLine("Entrega de agua por caminhao-pipa", 11, 24);
+
+  addWrapped("Entrega", `#${data.numeroEntrega}`);
+  addWrapped("Cliente", data.cliente);
+  addWrapped("CPF/CNPJ", data.documentoCliente || "-");
+  addWrapped("Telefone", data.telefoneCliente || "-");
+  addWrapped("Endereco", data.endereco);
+  addWrapped("Data da entrega", data.dataEntrega);
+  addWrapped("Quantidade", data.quantidade);
+  addWrapped("Motorista", data.motorista);
+
+  y -= 10;
+  addLine("Pagamento", 14, 22);
+  addWrapped("Valor total", data.valorTotal);
+  addWrapped("Valor pago", data.valorPago);
+  addWrapped("Valor pendente", data.valorPendente);
+  addWrapped("Forma de pagamento", data.formaPagamento);
+  addWrapped("Data do pagamento", data.dataPagamento);
+  addWrapped("Status", data.status);
+
+  y -= 10;
+  addLine("Observacao", 14, 22);
+  wrapPdfText(data.observacao || "Documento gerado pelo app Pipa Entregas.", 86).forEach((line) => addLine(line));
+  y -= 20;
+  addLine("Documento gerado pelo app Pipa Entregas.", 9, 14);
+
+  const content = contentLines.join("\n");
 
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
@@ -1575,6 +1958,28 @@ function createReceiptPdf(data) {
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
 
   return new Blob([pdf], { type: "application/pdf" });
+}
+
+function wrapPdfText(value, maxLength) {
+  const words = String(value || "").split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = "";
+
+  words.forEach((word) => {
+    const next = current ? `${current} ${word}` : word;
+    if (next.length > maxLength && current) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = next;
+    }
+  });
+
+  if (current) {
+    lines.push(current);
+  }
+
+  return lines.length ? lines : [""];
 }
 
 function downloadBlob(blob, fileName) {
@@ -1665,6 +2070,18 @@ function formatSourceLabel(payment) {
 function formatPaymentStatus(status) {
   const found = paymentStatuses.find(([value]) => value === status);
   return found?.[1] || "Pendente";
+}
+
+function getPaymentFormStatusOptions() {
+  return paymentStatuses.filter(([value]) => value !== "cancelado");
+}
+
+function getPaymentOptions(selectedValue = "") {
+  const options = getActivePaymentMethodOptions();
+  if (selectedValue && !options.some(([value]) => value === selectedValue)) {
+    return [...options, [selectedValue, `${formatPaymentMethod(selectedValue)} (inativa)`]];
+  }
+  return options;
 }
 
 function getPaymentStatusClass(status) {

@@ -1,9 +1,12 @@
+import { loadTruckHistory, recordStatusHistory, renderTimeline } from "./historico.js";
 import { renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canManageCompany, canManageTruckAssignments } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
+import { employeeIdInScope, filterByEmployeeScope, loadVisibleEmployeeIds } from "./team-scope.js";
 import { showToast } from "./ui.js";
+import { isEndBeforeStart, validateBrazilianPlate, validateDateInput, validateOptionalDateInput } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -11,6 +14,7 @@ const truckState = {
   caminhoes: [],
   motoristas: [],
   vinculos: [],
+  visibleEmployeeIds: null,
   selectedTruckId: null,
   currentPage: 1,
   searchTerm: "",
@@ -49,6 +53,7 @@ export async function renderCaminhoesPage() {
     return;
   }
 
+  truckState.visibleEmployeeIds = await loadVisibleEmployeeIds();
   renderShell();
   bindShellEvents();
   await Promise.all([loadMotoristas(), loadCaminhoes(), loadVinculos()]);
@@ -139,7 +144,7 @@ async function loadMotoristas() {
     return;
   }
 
-  truckState.motoristas = data || [];
+  truckState.motoristas = filterByEmployeeScope(data || [], truckState.visibleEmployeeIds, "id");
 }
 
 async function loadCaminhoes() {
@@ -192,7 +197,7 @@ async function loadVinculos() {
     return;
   }
 
-  truckState.vinculos = data || [];
+  truckState.vinculos = filterByEmployeeScope(data || [], truckState.visibleEmployeeIds, "motorista_id");
   renderSelectedTruck();
 }
 
@@ -300,6 +305,16 @@ function renderSelectedTruck() {
       <div id="assignment-form-container"></div>
       ${renderAssignments(truck.id)}
     </section>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2 class="panel-title">Historico do caminhao</h2>
+          <p class="field-hint">Agenda, entregas, abastecimentos, despesas e motoristas.</p>
+        </div>
+      </div>
+      <div id="truck-history" class="empty-state">Carregando historico...</div>
+    </section>
   `;
 
   document.querySelector("#edit-truck-button")?.addEventListener("click", () => {
@@ -331,6 +346,27 @@ function renderSelectedTruck() {
       await endAssignment(button.dataset.endAssignment);
     });
   });
+
+  renderTruckTimeline(truck.id);
+}
+
+async function renderTruckTimeline(truckId) {
+  const container = document.querySelector("#truck-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadTruckHistory(truckId, {
+    caminhoes: truckState.caminhoes,
+    motoristas: truckState.motoristas
+  });
+
+  if (truckState.selectedTruckId !== truckId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para este caminhao.");
 }
 
 function renderAssignments(truckId) {
@@ -445,9 +481,15 @@ async function saveTruck(formData, existingTruck = {}) {
   }
 
   const profile = getCurrentProfile();
+  const placa = validateBrazilianPlate(formData.get("placa"), { required: true });
+  if (!placa.ok) {
+    showToast(placa.message);
+    return;
+  }
+
   const payload = {
     nome: requiredText(formData, "nome", "Informe o nome do caminhao."),
-    placa: requiredText(formData, "placa", "Informe a placa do caminhao."),
+    placa: placa.value,
     capacidade_litros: positiveInteger(formData, "capacidade_litros", "Informe a capacidade em litros."),
     quilometragem: nonNegativeNumber(formData, "quilometragem", "Informe a quilometragem."),
     motorista_responsavel_id: optionalText(formData, "motorista_responsavel_id"),
@@ -466,7 +508,6 @@ async function saveTruck(formData, existingTruck = {}) {
     return;
   }
 
-  payload.placa = payload.placa.toUpperCase();
   payload.ativo = payload.status !== "inativo";
 
   const isEdit = Boolean(existingTruck?.id);
@@ -504,15 +545,25 @@ async function saveAssignment(truck, formData) {
 
   const profile = getCurrentProfile();
   const motoristaId = requiredText(formData, "motorista_id", "Selecione o motorista.");
-  const dataInicio = requiredText(formData, "data_inicio", "Informe a data inicial.");
-  const dataFim = optionalText(formData, "data_fim");
+  const dataInicioValidation = validateDateInput(formData.get("data_inicio"), "Informe a data inicial.");
+  const dataFimValidation = validateOptionalDateInput(formData.get("data_fim"), "Informe uma data final valida.");
+  const dataInicio = dataInicioValidation.value;
+  const dataFim = dataFimValidation.value;
   const tipo = String(formData.get("tipo") || "principal");
 
-  if (!motoristaId || !dataInicio) {
+  if (!motoristaId || !dataInicioValidation.ok || !dataFimValidation.ok) {
+    if (!dataInicioValidation.ok || !dataFimValidation.ok) {
+      showToast(dataInicioValidation.message || dataFimValidation.message);
+    }
     return;
   }
 
-  if (dataFim && new Date(`${dataFim}T00:00:00`) < new Date(`${dataInicio}T00:00:00`)) {
+  if (!employeeIdInScope(motoristaId, truckState.visibleEmployeeIds)) {
+    showToast("Voce so pode vincular motoristas da sua equipe.");
+    return;
+  }
+
+  if (isEndBeforeStart(dataInicio, dataFim)) {
     showToast("A data final nao pode ser anterior ao inicio.");
     return;
   }
@@ -596,6 +647,11 @@ async function endAssignment(id) {
   const profile = getCurrentProfile();
   const assignment = truckState.vinculos.find((item) => item.id === id);
   if (!assignment) {
+    return;
+  }
+
+  if (!employeeIdInScope(assignment.motorista_id, truckState.visibleEmployeeIds)) {
+    showToast("Voce so pode encerrar vinculos de motoristas da sua equipe.");
     return;
   }
 
@@ -703,6 +759,13 @@ async function toggleTruck(truck) {
   }
 
   showToast(truck.ativo ? "Caminhao inativado." : "Caminhao reativado.");
+  await recordStatusHistory({
+    entidadeTipo: "caminhao",
+    entidadeId: truck.id,
+    statusAnterior: truck.status,
+    statusNovo: nextActive ? "disponivel" : "inativo",
+    observacao: nextActive ? "Caminhao reativado." : "Caminhao inativado."
+  });
   await loadCaminhoes();
 }
 

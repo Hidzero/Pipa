@@ -7,6 +7,25 @@ let cachedContext = {
   mensagens: []
 };
 
+const defaultPaymentMethods = [
+  ["dinheiro", "Dinheiro"],
+  ["pix", "Pix"],
+  ["cartao_credito", "Cartao de credito"],
+  ["cartao_debito", "Cartao de debito"],
+  ["boleto", "Boleto"],
+  ["transferencia", "Transferencia"],
+  ["outro", "Outro"]
+];
+
+const defaultPreferences = {
+  exigir_foto_entrega: false,
+  exigir_assinatura_entrega: false,
+  permitir_entrega_parcial: true,
+  alerta_atraso_minutos: 15,
+  intervalo_agendamento_minutos: 60,
+  baixar_recibo_automaticamente: true
+};
+
 const defaultMessages = {
   contato: "Ola, {cliente}. Tudo bem? Aqui e da {empresa}.",
   confirmacao: "Ola, {cliente}. Seu pedido de {quantidade} litros foi confirmado para {data}.",
@@ -28,7 +47,7 @@ export async function loadCompanyContext(force = false) {
   const [empresaResult, mensagensResult] = await Promise.all([
     supabaseClient
       .from("empresas")
-      .select("id, nome, nome_fantasia, documento, telefone, whatsapp_principal, email, endereco, logo_path, texto_recibo, observacoes_operacionais")
+      .select("id, nome, nome_fantasia, documento, telefone, whatsapp_principal, email, endereco, logo_path, texto_recibo, observacoes_operacionais, formas_pagamento_ativas, preferencias")
       .eq("id", profile.empresa_id)
       .single(),
     supabaseClient
@@ -97,6 +116,32 @@ export function getReceiptCompanyData() {
     endereco: empresa.endereco || "",
     textoRecibo: empresa.texto_recibo || "Obrigado pela preferencia."
   };
+}
+
+export function getCompanyPreferences() {
+  return {
+    ...defaultPreferences,
+    ...(cachedContext.empresa?.preferencias || {})
+  };
+}
+
+export function getActivePaymentMethodOptions({ includeEmpty = true } = {}) {
+  const activeValues = getActivePaymentMethodValues();
+  const options = defaultPaymentMethods.filter(([value]) => activeValues.includes(value));
+  return includeEmpty ? [["", "Nao informado"], ...options] : options;
+}
+
+export function getAllPaymentMethodOptions() {
+  return defaultPaymentMethods;
+}
+
+function getActivePaymentMethodValues() {
+  const values = cachedContext.empresa?.formas_pagamento_ativas;
+  if (Array.isArray(values) && values.length) {
+    return values;
+  }
+
+  return defaultPaymentMethods.map(([value]) => value);
 }
 
 function onlyDigits(value) {

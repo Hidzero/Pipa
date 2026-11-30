@@ -130,6 +130,34 @@ export function canAccessRouteByProfile(route, profile) {
   return ["/dashboard"].includes(route);
 }
 
+export function getPermissionSnapshot(profile) {
+  const routes = ["/dashboard", "/clientes", "/funcionarios", "/caminhoes", "/pedidos", "/agenda", "/rota", "/financeiro", "/relatorios", "/auditoria", "/configuracoes", "/sincronizacao"];
+  return {
+    nivel_acesso: getAccessLevel(profile),
+    funcao: getOperationalRole(profile),
+    rotas: routes.reduce((accumulator, route) => {
+      accumulator[route] = canAccessRouteByProfile(route, profile);
+      return accumulator;
+    }, {}),
+    acoes: {
+      gerenciar_empresa: canManageCompany(profile),
+      gerenciar_configuracoes: canManageCompanySettings(profile),
+      ver_equipe: canViewTeam(profile),
+      gerenciar_funcionarios: canManageEmployees(profile),
+      gerenciar_vinculos_caminhao: canManageTruckAssignments(profile),
+      criar_pedidos: canCreateOrders(profile),
+      editar_pedidos_operacionais: canEditOrderOperations(profile),
+      editar_pedidos_financeiros: canEditOrderFinancials(profile),
+      cancelar_pedidos: canCancelOrders(profile),
+      gerenciar_agenda: canManageSchedule(profile),
+      operar_entregas: canOperateDeliveries(profile),
+      ver_financeiro: canViewFinance(profile),
+      gerenciar_financeiro: canManageFinance(profile),
+      ver_auditoria: canViewAudit(profile)
+    }
+  };
+}
+
 export function formatAccessLevel(profile) {
   const labels = {
     administrador: "Administrador da empresa",

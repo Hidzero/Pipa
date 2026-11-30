@@ -71,6 +71,7 @@ function renderShell() {
           ${selectField("report-driver", "Motorista", reportState.motoristaId, [["", "Todos"], ...reportState.references.motoristas.map((driver) => [driver.id, driver.nome])])}
           <button class="button" type="button" id="apply-report-filter">Aplicar filtro</button>
           <button class="ghost-button" type="button" id="export-report-csv">Exportar CSV</button>
+          <button class="ghost-button" type="button" id="export-report-pdf">Exportar PDF</button>
         </div>
       </section>
 
@@ -116,6 +117,23 @@ function renderShell() {
           <div id="truck-result-report" class="empty-state">Carregando...</div>
         </section>
       </section>
+
+      <section class="report-grid">
+        <section class="panel">
+          <h2 class="panel-title">Entregas por dia</h2>
+          <div id="daily-deliveries-report" class="empty-state">Carregando...</div>
+        </section>
+
+        <section class="panel">
+          <h2 class="panel-title">Valores pendentes</h2>
+          <div id="open-payments-report" class="empty-state">Carregando...</div>
+        </section>
+
+        <section class="panel wide-panel">
+          <h2 class="panel-title">Resumo financeiro do periodo</h2>
+          <div id="financial-summary-report" class="empty-state">Carregando...</div>
+        </section>
+      </section>
     </section>
   `;
 
@@ -150,6 +168,10 @@ function bindReportEvents() {
 
   document.querySelector("#export-report-csv")?.addEventListener("click", () => {
     exportReportsCsv();
+  });
+
+  document.querySelector("#export-report-pdf")?.addEventListener("click", () => {
+    exportReportsPdf();
   });
 }
 
@@ -332,6 +354,9 @@ function renderReportData(data) {
   renderFuelByTruck(data);
   renderDeliveriesByDriver(data);
   renderTruckResult(data);
+  renderDailyDeliveries(data);
+  renderOpenPayments(data);
+  renderFinancialSummary(data, metrics);
 }
 
 function applyReportFilters(data) {
@@ -552,6 +577,85 @@ function renderTruckResult(data) {
     : "Nenhum resultado por caminhao no periodo.";
 }
 
+function renderDailyDeliveries(data) {
+  const container = document.querySelector("#daily-deliveries-report");
+  if (!container) {
+    return;
+  }
+
+  const rows = data.entregas
+    .filter((delivery) => delivery.status !== "cancelado")
+    .reduce((acc, delivery) => {
+      const day = toInputDate(new Date(delivery.created_at));
+      const current = acc.get(day) || { day, count: 0, liters: 0, value: 0 };
+      current.count += 1;
+      current.liters += Number(delivery.quantidade_entregue_litros || 0);
+      current.value += Number(delivery.valor_recebido || 0);
+      acc.set(day, current);
+      return acc;
+    }, new Map());
+
+  const list = [...rows.values()].sort((a, b) => a.day.localeCompare(b.day));
+  container.className = list.length ? "report-table-scroll" : "empty-state";
+  container.innerHTML = list.length
+    ? reportTable(["Data", "Entregas", "Litros", "Valor"], list.map((row) => [
+        formatDate(row.day),
+        String(row.count),
+        formatLiters(row.liters),
+        formatCurrency(row.value)
+      ]))
+    : "Nenhuma entrega concluida no periodo.";
+}
+
+function renderOpenPayments(data) {
+  const container = document.querySelector("#open-payments-report");
+  if (!container) {
+    return;
+  }
+
+  const list = data.pagamentos
+    .filter((payment) => !["pago", "cancelado"].includes(payment.status) && Number(payment.valor_pendente || 0) > 0)
+    .sort((a, b) => Number(b.valor_pendente || 0) - Number(a.valor_pendente || 0))
+    .slice(0, 10);
+
+  container.className = list.length ? "report-list" : "empty-state";
+  container.innerHTML = list.length
+    ? list.map((payment) => {
+        const delivery = data.entregas.find((item) => item.id === payment.entrega_id);
+        const source = delivery?.numero_entrega ? `Entrega #${delivery.numero_entrega}` : payment.pedido_id ? `Pedido ${payment.pedido_id.slice(0, 8)}` : "Origem nao informada";
+        return reportRow(getClienteName(data, payment.cliente_id), `${formatPaymentStatus(payment.status)} · ${source} · venc. ${formatDate(payment.data_vencimento)}`, formatCurrency(payment.valor_pendente));
+      }).join("")
+    : "Nenhum valor pendente nos filtros atuais.";
+}
+
+function renderFinancialSummary(data, metrics) {
+  const container = document.querySelector("#financial-summary-report");
+  if (!container) {
+    return;
+  }
+
+  const activePayments = data.pagamentos.filter((payment) => payment.status !== "cancelado");
+  const paidCount = activePayments.filter((payment) => payment.status === "pago").length;
+  const partialCount = activePayments.filter((payment) => payment.status === "parcial").length;
+  const pendingCount = activePayments.filter((payment) => payment.status === "pendente").length;
+  const overdueCount = activePayments.filter((payment) => payment.status === "vencido").length;
+  const grossMargin = metrics.revenue ? (metrics.estimatedResult / metrics.revenue) * 100 : 0;
+
+  container.className = "report-table-scroll";
+  container.innerHTML = reportTable(["Indicador", "Valor"], [
+    ["Pagamentos pagos", String(paidCount)],
+    ["Pagamentos parciais", String(partialCount)],
+    ["Pagamentos pendentes", String(pendingCount)],
+    ["Pagamentos vencidos", String(overdueCount)],
+    ["Faturamento recebido", formatCurrency(metrics.revenue)],
+    ["Valores em aberto", formatCurrency(metrics.openAmount)],
+    ["Gastos com combustivel", formatCurrency(metrics.fuelCost)],
+    ["Gastos gerais", formatCurrency(metrics.expenseCost)],
+    ["Resultado estimado", formatCurrency(metrics.estimatedResult)],
+    ["Margem estimada", `${grossMargin.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%`]
+  ]);
+}
+
 function reportRow(title, subtitle, value) {
   return `
     <article class="report-row">
@@ -561,6 +665,19 @@ function reportRow(title, subtitle, value) {
       </div>
       <strong>${escapeHtml(value)}</strong>
     </article>
+  `;
+}
+
+function reportTable(headers, rows) {
+  return `
+    <table class="report-table">
+      <thead>
+        <tr>${headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")}</tr>
+      </thead>
+      <tbody>
+        ${rows.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}
+      </tbody>
+    </table>
   `;
 }
 
@@ -598,7 +715,7 @@ function renderReportError() {
     ${metricCard("Faturamento", "-")}
     ${metricCard("Em aberto", "-")}
   `;
-  ["#top-clients-report", "#delivery-status-report", "#expense-category-report", "#fuel-truck-report", "#driver-deliveries-report", "#truck-result-report"].forEach((selector) => {
+  ["#top-clients-report", "#delivery-status-report", "#expense-category-report", "#fuel-truck-report", "#driver-deliveries-report", "#truck-result-report", "#daily-deliveries-report", "#open-payments-report", "#financial-summary-report"].forEach((selector) => {
     const container = document.querySelector(selector);
     if (container) {
       container.className = "empty-state";
@@ -684,6 +801,103 @@ function exportReportsCsv() {
   URL.revokeObjectURL(url);
 }
 
+function exportReportsPdf() {
+  if (!reportState.data) {
+    showToast("Carregue o relatorio antes de exportar.");
+    return;
+  }
+
+  const data = reportState.data;
+  const metrics = calculateMetrics(data);
+  const html = buildPrintableReportHtml(data, metrics);
+  const printWindow = window.open("", "_blank");
+
+  if (!printWindow) {
+    showToast("Nao foi possivel abrir a janela do PDF. Verifique o bloqueador de pop-ups.");
+    return;
+  }
+
+  printWindow.document.write(html);
+  printWindow.document.close();
+  printWindow.focus();
+  window.setTimeout(() => printWindow.print(), 500);
+}
+
+function buildPrintableReportHtml(data, metrics) {
+  const summaryRows = [
+    ["Periodo", `${formatDate(reportState.startDate)} ate ${formatDate(reportState.endDate)}`],
+    ["Entregas", String(metrics.deliveriesCount)],
+    ["Litros entregues", formatLiters(metrics.deliveredLiters)],
+    ["Faturamento", formatCurrency(metrics.revenue)],
+    ["Valores pendentes", formatCurrency(metrics.openAmount)],
+    ["Combustivel", formatCurrency(metrics.fuelCost)],
+    ["Despesas", formatCurrency(metrics.expenseCost)],
+    ["Resultado estimado", formatCurrency(metrics.estimatedResult)]
+  ];
+  const deliveryRows = data.entregas
+    .filter((delivery) => delivery.status !== "cancelado")
+    .slice(0, 80)
+    .map((delivery) => [
+      `#${delivery.numero_entrega || delivery.id.slice(0, 8)}`,
+      formatDate(delivery.created_at),
+      getClienteName(data, delivery.cliente_id),
+      getTruckName(data, delivery.caminhao_id),
+      getDriverName(data, delivery.motorista_id),
+      formatLiters(delivery.quantidade_entregue_litros),
+      formatCurrency(delivery.valor_recebido)
+    ]);
+  const openRows = data.pagamentos
+    .filter((payment) => !["pago", "cancelado"].includes(payment.status) && Number(payment.valor_pendente || 0) > 0)
+    .slice(0, 80)
+    .map((payment) => [
+      getClienteName(data, payment.cliente_id),
+      formatPaymentStatus(payment.status),
+      formatDate(payment.data_vencimento),
+      formatCurrency(payment.valor_total),
+      formatCurrency(payment.valor_pago),
+      formatCurrency(payment.valor_pendente)
+    ]);
+
+  return `
+    <!doctype html>
+    <html lang="pt-BR">
+      <head>
+        <meta charset="utf-8">
+        <title>Relatorio Pipa Entregas</title>
+        <style>
+          body { font-family: Arial, sans-serif; color: #13201e; margin: 32px; }
+          h1 { margin: 0 0 6px; font-size: 24px; }
+          h2 { margin: 24px 0 10px; font-size: 16px; }
+          p { margin: 0 0 18px; color: #667085; }
+          table { width: 100%; border-collapse: collapse; margin-bottom: 18px; font-size: 11px; }
+          th, td { padding: 8px; border: 1px solid #d6e1de; text-align: left; vertical-align: top; }
+          th { background: #eef7f5; }
+          @page { margin: 18mm; }
+        </style>
+      </head>
+      <body>
+        <h1>Relatorio Pipa Entregas</h1>
+        <p>${escapeHtml(formatDate(new Date()))}</p>
+        <h2>Resumo</h2>
+        ${printTable(["Indicador", "Valor"], summaryRows)}
+        <h2>Entregas por periodo</h2>
+        ${deliveryRows.length ? printTable(["Entrega", "Data", "Cliente", "Caminhao", "Motorista", "Litros", "Valor"], deliveryRows) : "<p>Nenhuma entrega no periodo.</p>"}
+        <h2>Valores pendentes</h2>
+        ${openRows.length ? printTable(["Cliente", "Status", "Vencimento", "Total", "Pago", "Pendente"], openRows) : "<p>Nenhum valor pendente.</p>"}
+      </body>
+    </html>
+  `;
+}
+
+function printTable(headers, rows) {
+  return `
+    <table>
+      <thead><tr>${headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}</tbody>
+    </table>
+  `;
+}
+
 function buildCsvRows(data) {
   const deliveryRows = data.entregas.map((delivery) => [
     "entrega",
@@ -751,6 +965,18 @@ function formatOrderStatus(status) {
     em_rota: "Em rota",
     em_entrega: "Em entrega",
     concluido: "Concluido",
+    cancelado: "Cancelado"
+  };
+
+  return labels[status] || "Sem status";
+}
+
+function formatPaymentStatus(status) {
+  const labels = {
+    pago: "Pago",
+    parcial: "Parcial",
+    pendente: "Pendente",
+    vencido: "Vencido",
     cancelado: "Cancelado"
   };
 

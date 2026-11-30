@@ -1,9 +1,11 @@
-import { buildWhatsAppAnchor, loadCompanyContext } from "./empresa.js";
+import { buildWhatsAppAnchor, getActivePaymentMethodOptions, getCompanyPreferences, loadCompanyContext } from "./empresa.js";
+import { loadDeliveryHistory, recordStatusHistory, renderTimeline } from "./historico.js";
 import { enqueueSupabaseMutation, renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canOperateDeliveries, isAdmin, isDriverEmployee, isSupervisor } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
+import { applyEmployeeScope, employeeIdInScope, filterByEmployeeScope, loadVisibleEmployeeIds } from "./team-scope.js";
 import { showToast } from "./ui.js";
 
 const app = document.querySelector("#app");
@@ -15,12 +17,16 @@ const routeState = {
   locais: [],
   caminhoes: [],
   motoristas: [],
+  entregas: [],
+  reservoirCount: 4,
   activeDeliveryFormId: null,
   signatureHasDrawing: false,
   selectedScheduleId: null,
   currentPage: 1,
   routeDate: toInputDate(new Date()),
   motoristaFilter: "",
+  visibleEmployeeIds: null,
+  statusView: "pendentes",
   isLoading: false
 };
 
@@ -65,9 +71,12 @@ export async function renderRotaPage() {
     routeState.motoristaFilter = profile.id;
   }
 
+  routeState.visibleEmployeeIds = await loadVisibleEmployeeIds();
   renderShell();
   bindShellEvents();
   await Promise.all([loadCompanyContext(), loadClientes(), loadLocais(), loadCaminhoes(), loadMotoristas(), loadPedidos()]);
+  renderShell();
+  bindShellEvents();
   await loadRoute();
 }
 
@@ -100,6 +109,17 @@ function renderShell() {
             <button class="ghost-button compact-button" type="button" id="today-route-date">Hoje</button>
             <button class="ghost-button compact-button" type="button" id="next-route-date">Proximo</button>
           </div>
+        </div>
+        <div class="segmented-control route-view-tabs" role="tablist" aria-label="Filtro de entregas da rota">
+          ${routeViewButton("pendentes", "Pendentes")}
+          ${routeViewButton("concluidas", "Concluidas")}
+          ${routeViewButton("todas", "Todas")}
+        </div>
+        <div class="route-summary-grid" id="route-summary">
+          ${summaryCard("Entregas", "...")}
+          ${summaryCard("Atrasadas", "...")}
+          ${summaryCard("Litros", "...")}
+          ${summaryCard("Valor", "...")}
         </div>
       </section>
 
@@ -134,7 +154,26 @@ function bindShellEvents() {
   document.querySelector("#route-driver-filter")?.addEventListener("change", (event) => {
     routeState.motoristaFilter = event.target.value;
     routeState.currentPage = 1;
+    ensureSelectedRouteItemVisible();
+    renderRouteSummary();
     renderRouteList();
+    renderSelectedRouteItem();
+  });
+
+  document.querySelectorAll("[data-route-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+      routeState.statusView = button.dataset.routeView;
+      routeState.currentPage = 1;
+      document.querySelectorAll("[data-route-view]").forEach((tab) => {
+        const isActive = tab.dataset.routeView === routeState.statusView;
+        tab.classList.toggle("active", isActive);
+        tab.setAttribute("aria-selected", String(isActive));
+      });
+      ensureSelectedRouteItemVisible();
+      renderRouteSummary();
+      renderRouteList();
+      renderSelectedRouteItem();
+    });
   });
 
   document.querySelector("#previous-route-date")?.addEventListener("click", async () => {
@@ -223,7 +262,7 @@ async function loadMotoristas() {
     return;
   }
 
-  routeState.motoristas = data || [];
+  routeState.motoristas = filterByEmployeeScope(data || [], routeState.visibleEmployeeIds, "id");
 }
 
 async function loadPedidos() {
@@ -263,9 +302,7 @@ async function loadRoute() {
     .order("ordem", { ascending: true })
     .order("data_inicio", { ascending: true });
 
-  if (isDriverEmployee(profile)) {
-    query = query.eq("motorista_id", profile.id);
-  }
+  query = applyEmployeeScope(query, "motorista_id", routeState.visibleEmployeeIds);
 
   const { data, error } = await query;
   routeState.isLoading = false;
@@ -278,13 +315,40 @@ async function loadRoute() {
   }
 
   routeState.agenda = data || [];
+  await loadDeliveriesForRoute();
 
   if (!routeState.selectedScheduleId || !routeState.agenda.some((item) => item.id === routeState.selectedScheduleId)) {
     routeState.selectedScheduleId = routeState.agenda[0]?.id || null;
   }
 
+  ensureSelectedRouteItemVisible();
+
   renderRouteList();
   renderSelectedRouteItem();
+}
+
+async function loadDeliveriesForRoute() {
+  const profile = getCurrentProfile();
+  const orderIds = [...new Set(routeState.agenda.map((item) => item.pedido_id).filter(Boolean))];
+
+  if (!orderIds.length) {
+    routeState.entregas = [];
+    return;
+  }
+
+  const { data, error } = await supabaseClient
+    .from("entregas")
+    .select("id, numero_entrega, pedido_id, horario_chegada, horario_saida, quantidade_entregue_litros, valor_recebido, foto_path, assinatura_path, status")
+    .eq("empresa_id", profile.empresa_id)
+    .in("pedido_id", orderIds);
+
+  if (error) {
+    routeState.entregas = [];
+    showToast(error.message || "Nao foi possivel carregar os anexos das entregas.");
+    return;
+  }
+
+  routeState.entregas = data || [];
 }
 
 function renderRouteList() {
@@ -294,9 +358,11 @@ function renderRouteList() {
   }
 
   const items = getFilteredRouteItems();
+  const nextItem = getNextPendingRouteItem();
   routeState.currentPage = normalizePage(routeState.currentPage, items.length);
   const pageItems = getPageItems(items, routeState.currentPage);
   updateCountLabel(`${items.length} entrega${items.length === 1 ? "" : "s"}`);
+  renderRouteSummary();
 
   if (routeState.isLoading) {
     list.innerHTML = `<div class="empty-state">Carregando rota...</div>`;
@@ -313,10 +379,14 @@ function renderRouteList() {
       const pedido = getPedido(item.pedido_id);
       const cliente = getCliente(pedido?.cliente_id);
       const local = getLocal(pedido?.local_entrega_id);
+      const isNext = item.id === nextItem?.id;
+      const isLate = isRouteItemLate(item, pedido);
       return `
-        <button class="list-item list-button ${item.id === routeState.selectedScheduleId ? "selected" : ""}" type="button" data-route-id="${item.id}">
+        <button class="list-item list-button ${item.id === routeState.selectedScheduleId ? "selected" : ""} ${isNext ? "next-route-item" : ""} ${isLate ? "late-route-item" : ""}" type="button" data-route-id="${item.id}">
           <span class="item-main">
             <strong>${String(item.ordem || 1).padStart(2, "0")} · ${formatTime(item.data_inicio)} · ${escapeHtml(cliente?.nome || "Cliente")}</strong>
+            ${isNext ? `<span class="next-route-label">Proxima entrega</span>` : ""}
+            ${isLate ? `<span class="late-route-label">Atrasada</span>` : ""}
             <span>${formatLiters(pedido?.quantidade_solicitada_litros)} · ${formatCurrency(pedido?.valor_total)}</span>
             <span>${escapeHtml(local?.endereco || "Local nao encontrado")}</span>
           </span>
@@ -362,6 +432,8 @@ function renderSelectedRouteItem() {
   const local = getLocal(pedido?.local_entrega_id);
   const truck = getTruck(item.caminhao_id);
   const driverName = getDriverName(item.motorista_id);
+  const delivery = getDeliveryByOrderId(item.pedido_id);
+  const isLate = isRouteItemLate(item, pedido);
 
   detail.innerHTML = `
     <section class="panel">
@@ -372,6 +444,10 @@ function renderSelectedRouteItem() {
         </div>
         <span class="status-pill ${getStatusClass(pedido?.status)}">${formatOrderStatus(pedido?.status)}</span>
       </div>
+
+      ${isLate ? `<div class="alert-item route-file-alert">Entrega atrasada em relacao ao horario agendado.</div>` : ""}
+      ${buildDeliveryFileNotice(pedido, delivery)}
+      ${buildCompletedDeliverySummary(pedido, delivery)}
 
       <dl class="details-list">
         <div><dt>Telefone</dt><dd>${escapeHtml(cliente?.telefone || "-")}</dd></div>
@@ -388,6 +464,7 @@ function renderSelectedRouteItem() {
       </dl>
 
       <div class="button-row">
+        ${buildPhoneLink(cliente?.telefone)}
         ${buildGoogleMapsLink(local?.latitude, local?.longitude, local?.endereco)}
         ${buildWazeLink(local?.latitude, local?.longitude, local?.endereco)}
         ${buildWhatsAppLink(cliente?.telefone, cliente?.nome, item)}
@@ -397,6 +474,18 @@ function renderSelectedRouteItem() {
         ${buildStatusActions(item, pedido)}
       </div>
     </section>
+
+    ${delivery ? `
+      <section class="panel">
+        <div class="panel-heading">
+          <div>
+            <h2 class="panel-title">Historico da entrega</h2>
+            <p class="field-hint">Status, reservatorios, pagamentos, recibos e alteracoes registradas.</p>
+          </div>
+        </div>
+        <div id="delivery-history" class="empty-state">Carregando historico...</div>
+      </section>
+    ` : ""}
   `;
 
   document.querySelectorAll("[data-next-status]").forEach((button) => {
@@ -408,6 +497,38 @@ function renderSelectedRouteItem() {
   document.querySelector("#delivery-register-button")?.addEventListener("click", async () => {
     await renderDeliveryForm(item);
   });
+
+  document.querySelector("#delivery-edit-button")?.addEventListener("click", async () => {
+    await renderDeliveryForm(item);
+  });
+
+  document.querySelector("#arrival-button")?.addEventListener("click", async () => {
+    await markArrival(item, pedido);
+  });
+
+  if (delivery) {
+    renderDeliveryTimeline(delivery.id, item.id);
+  }
+}
+
+async function renderDeliveryTimeline(deliveryId, scheduleId) {
+  const container = document.querySelector("#delivery-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadDeliveryHistory(deliveryId, {
+    clientes: routeState.clientes,
+    caminhoes: routeState.caminhoes,
+    motoristas: routeState.motoristas
+  });
+
+  if (routeState.selectedScheduleId !== scheduleId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para esta entrega.");
 }
 
 function buildStatusActions(item, pedido) {
@@ -415,8 +536,15 @@ function buildStatusActions(item, pedido) {
     return `<div class="empty-state">Seu usuario pode visualizar esta entrega, mas nao pode alterar o status.</div>`;
   }
 
-  if (!pedido || ["cancelado", "concluido"].includes(pedido.status)) {
+  if (!pedido || pedido.status === "cancelado") {
     return `<div class="empty-state">Pedido sem acao de rota disponivel.</div>`;
+  }
+
+  if (pedido.status === "concluido") {
+    return `
+      <button class="secondary-button" type="button" id="delivery-edit-button">Ver ou editar entrega</button>
+      <div id="delivery-form-container"></div>
+    `;
   }
 
   if (pedido.status === "em_entrega") {
@@ -427,10 +555,114 @@ function buildStatusActions(item, pedido) {
   }
 
   if (pedido.status === "em_rota") {
-    return `<button class="button" type="button" data-next-status="em_entrega">Iniciar entrega</button>`;
+    return `<button class="button" type="button" id="arrival-button">Marcar chegada no local</button>`;
   }
 
   return `<button class="button" type="button" data-next-status="em_rota">Sair para rota</button>`;
+}
+
+async function markArrival(item, pedido) {
+  if (!pedido?.id || !canOperateRouteItem(item)) {
+    showToast("Seu usuario nao possui permissao para marcar chegada.");
+    return;
+  }
+
+  if (!isAllowedStatusTransition(pedido.status, "em_entrega")) {
+    showToast("Esta entrega nao pode ser marcada como chegada neste status.");
+    return;
+  }
+
+  const profile = getCurrentProfile();
+  const previousStatus = pedido.status;
+  const delivery = getDeliveryByOrderId(item.pedido_id);
+  const arrivalTime = new Date().toISOString();
+  const deliveryPayload = {
+    empresa_id: profile.empresa_id,
+    pedido_id: item.pedido_id,
+    agenda_id: item.id,
+    cliente_id: pedido.cliente_id,
+    local_entrega_id: pedido.local_entrega_id,
+    motorista_id: item.motorista_id,
+    caminhao_id: item.caminhao_id,
+    horario_chegada: delivery?.horario_chegada || arrivalTime,
+    status: "em_entrega",
+    updated_by: profile.id,
+    created_by: profile.id
+  };
+
+  if (!navigator.onLine) {
+    const deliveryId = delivery?.id || crypto.randomUUID();
+    enqueueSupabaseMutation({
+      table: "entregas",
+      operation: "upsert",
+      payload: delivery?.id ? deliveryPayload : { ...deliveryPayload, id: deliveryId },
+      options: { onConflict: "pedido_id" },
+      label: "Chegada registrada"
+    });
+    enqueueSupabaseMutation({
+      table: "pedidos",
+      operation: "update",
+      payload: { status: "em_entrega" },
+      match: { id: item.pedido_id },
+      label: "Pedido em entrega"
+    });
+
+    pedido.status = "em_entrega";
+    upsertDeliverySummary({
+      ...delivery,
+      id: deliveryId,
+      pedido_id: item.pedido_id,
+      horario_chegada: deliveryPayload.horario_chegada,
+      status: "em_entrega"
+    });
+    showToast("Chegada salva offline. Sincronize quando a internet voltar.");
+    renderRouteSummary();
+    renderRouteList();
+    renderSelectedRouteItem();
+    return;
+  }
+
+  const { data: savedDelivery, error: deliveryError } = await supabaseClient
+    .from("entregas")
+    .upsert(deliveryPayload, { onConflict: "pedido_id" })
+    .select("id, numero_entrega, pedido_id, horario_chegada, horario_saida, quantidade_entregue_litros, valor_recebido, foto_path, assinatura_path, status")
+    .single();
+
+  if (deliveryError) {
+    showToast(deliveryError.message || "Nao foi possivel registrar a chegada.");
+    return;
+  }
+
+  const { error: orderError } = await supabaseClient
+    .from("pedidos")
+    .update({ status: "em_entrega" })
+    .eq("id", item.pedido_id);
+
+  if (orderError) {
+    showToast("Chegada salva, mas o pedido nao foi marcado como em entrega.");
+    return;
+  }
+
+  pedido.status = "em_entrega";
+  upsertDeliverySummary(savedDelivery);
+  await recordStatusHistory({
+    entidadeTipo: "pedido",
+    entidadeId: pedido.id,
+    statusAnterior: previousStatus,
+    statusNovo: "em_entrega",
+    observacao: "Chegada marcada pela rota do motorista."
+  });
+  await recordStatusHistory({
+    entidadeTipo: "entrega",
+    entidadeId: savedDelivery.id,
+    statusAnterior: delivery?.status || previousStatus,
+    statusNovo: "em_entrega",
+    observacao: "Horario de chegada registrado pela rota."
+  });
+  showToast("Chegada registrada.");
+  renderRouteSummary();
+  renderRouteList();
+  renderSelectedRouteItem();
 }
 
 async function updateOrderStatus(pedido, nextStatus) {
@@ -438,6 +670,7 @@ async function updateOrderStatus(pedido, nextStatus) {
     return;
   }
 
+  const previousStatus = pedido.status;
   const item = routeState.agenda.find((agendaItem) => agendaItem.pedido_id === pedido.id);
   if (!canOperateRouteItem(item)) {
     showToast("Seu usuario nao possui permissao para alterar esta entrega.");
@@ -460,6 +693,13 @@ async function updateOrderStatus(pedido, nextStatus) {
   }
 
   pedido.status = nextStatus;
+  await recordStatusHistory({
+    entidadeTipo: "pedido",
+    entidadeId: pedido.id,
+    statusAnterior: previousStatus,
+    statusNovo: nextStatus,
+    observacao: "Status alterado pela rota do motorista."
+  });
   showToast(nextStatus === "em_rota" ? "Entrega marcada como em rota." : "Entrega marcada como em entrega.");
   renderRouteList();
   renderSelectedRouteItem();
@@ -479,15 +719,18 @@ async function renderDeliveryForm(item) {
   const pedido = getPedido(item.pedido_id);
   const existingDelivery = await loadDelivery(item.pedido_id);
   const reservoirs = existingDelivery ? await loadDeliveryReservoirs(existingDelivery.id) : [];
+  const assetUrls = await loadDeliveryAssetUrls(existingDelivery);
   const now = new Date().toISOString();
+  const isCompletedDelivery = getPedido(item.pedido_id)?.status === "concluido";
 
   routeState.activeDeliveryFormId = item.id;
   routeState.signatureHasDrawing = false;
+  routeState.reservoirCount = Math.max(4, reservoirs.length || 0);
 
   container.innerHTML = `
     <section class="nested-panel delivery-form-panel">
       <div class="panel-heading">
-        <h3>Registro da entrega</h3>
+        <h3>${isCompletedDelivery ? "Editar entrega" : "Registro da entrega"}</h3>
         <button class="ghost-button compact-button" type="button" id="cancel-delivery-form">Cancelar</button>
       </div>
       <form class="form" id="delivery-form">
@@ -498,7 +741,7 @@ async function renderDeliveryForm(item) {
           ${inputField("quilometragem_saida", "Km de saida", existingDelivery?.quilometragem_saida, "number", false, "0.1")}
           ${inputField("quantidade_entregue_litros", "Litros entregues", existingDelivery?.quantidade_entregue_litros || pedido?.quantidade_solicitada_litros || 0, "number", true, "1")}
           ${inputField("nome_recebedor", "Nome de quem recebeu", existingDelivery?.nome_recebedor)}
-          ${selectField("forma_pagamento", "Forma de pagamento", existingDelivery?.forma_pagamento || pedido?.forma_pagamento || "", paymentMethods)}
+          ${selectField("forma_pagamento", "Forma de pagamento", existingDelivery?.forma_pagamento || pedido?.forma_pagamento || "", getPaymentOptions(existingDelivery?.forma_pagamento || pedido?.forma_pagamento))}
           ${inputField("valor_recebido", "Valor recebido", existingDelivery?.valor_recebido ?? pedido?.valor_total ?? 0, "number", true, "0.01")}
         </div>
 
@@ -506,19 +749,22 @@ async function renderDeliveryForm(item) {
           <input id="entrega_parcial" name="entrega_parcial" type="checkbox" ${existingDelivery?.entrega_parcial ? "checked" : ""}>
           Entrega parcial
         </label>
+        <p class="field-hint" id="partial-delivery-hint"></p>
 
         ${textareaField("observacoes", "Observacoes", existingDelivery?.observacoes)}
 
         <section class="nested-panel">
           <h3>Reservatorios abastecidos</h3>
-          <div class="reservoir-grid">
-            ${[0, 1, 2, 3].map((index) => reservoirFields(index, reservoirs[index])).join("")}
+          <div class="reservoir-grid" id="reservoir-grid">
+            ${renderReservoirFields(reservoirs)}
           </div>
-          <p class="field-hint">Use uma linha por reservatorio abastecido. Linhas vazias sao ignoradas.</p>
+          <div class="reservoir-summary" id="reservoir-summary">Informe os litros abastecidos em cada reservatorio.</div>
+          <button class="ghost-button compact-button" id="add-reservoir-button" type="button">Adicionar reservatorio</button>
         </section>
 
         <section class="nested-panel">
           <h3>Foto e assinatura</h3>
+          ${buildExistingAttachmentPreview(existingDelivery, assetUrls)}
           <div class="form-grid">
             <div class="field">
               <label for="foto_entrega">Foto da entrega</label>
@@ -534,8 +780,9 @@ async function renderDeliveryForm(item) {
           </div>
         </section>
 
-        <button class="button" type="submit">Concluir entrega</button>
+        <button class="button" type="submit">${isCompletedDelivery ? "Salvar alteracoes" : "Concluir entrega"}</button>
       </form>
+      <div id="delivery-review-container"></div>
     </section>
   `;
 
@@ -545,17 +792,320 @@ async function renderDeliveryForm(item) {
   });
 
   setupSignaturePad();
+  bindDeliveryFormControls(pedido, reservoirs);
 
   document.querySelector("#delivery-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
-    await saveDelivery(item, new FormData(event.currentTarget), existingDelivery, reservoirs);
+    const formData = new FormData(event.currentTarget);
+    if (!validateDeliveryFormData(formData, pedido, existingDelivery)) {
+      return;
+    }
+    renderDeliveryReview(item, formData, existingDelivery, reservoirs);
   });
+}
+
+async function loadDeliveryAssetUrls(delivery) {
+  if (!delivery) {
+    return {};
+  }
+
+  const [photoUrl, signatureUrl] = await Promise.all([
+    getSignedStorageUrl("fotos-entregas", delivery.foto_path),
+    getSignedStorageUrl("assinaturas", delivery.assinatura_path)
+  ]);
+
+  return { photoUrl, signatureUrl };
+}
+
+async function getSignedStorageUrl(bucket, path) {
+  if (!path) {
+    return "";
+  }
+
+  const { data, error } = await supabaseClient.storage
+    .from(bucket)
+    .createSignedUrl(path, 60 * 60);
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel carregar um anexo.");
+    return "";
+  }
+
+  return data?.signedUrl || "";
+}
+
+function buildExistingAttachmentPreview(delivery, assetUrls) {
+  if (!delivery?.foto_path && !delivery?.assinatura_path) {
+    return `<div class="empty-state compact-empty">Nenhum anexo salvo nesta entrega.</div>`;
+  }
+
+  return `
+    <div class="attachment-preview-grid">
+      ${delivery.foto_path ? buildAttachmentPreview("Foto salva", assetUrls.photoUrl, "Abrir foto") : buildMissingAttachment("Foto nao enviada")}
+      ${delivery.assinatura_path ? buildAttachmentPreview("Assinatura salva", assetUrls.signatureUrl, "Abrir assinatura") : buildMissingAttachment("Assinatura nao enviada")}
+    </div>
+  `;
+}
+
+function buildAttachmentPreview(label, url, actionLabel) {
+  if (!url) {
+    return `
+      <div class="attachment-preview">
+        <span>${escapeHtml(label)}</span>
+        <small>Arquivo salvo, mas sem link temporario no momento.</small>
+      </div>
+    `;
+  }
+
+  return `
+    <a class="attachment-preview" href="${escapeAttribute(url)}" target="_blank" rel="noopener">
+      <img src="${escapeAttribute(url)}" alt="${escapeAttribute(label)}">
+      <span>${escapeHtml(label)}</span>
+      <small>${escapeHtml(actionLabel)}</small>
+    </a>
+  `;
+}
+
+function buildMissingAttachment(label) {
+  return `
+    <div class="attachment-preview attachment-preview-empty">
+      <span>${escapeHtml(label)}</span>
+      <small>Opcional</small>
+    </div>
+  `;
+}
+
+function bindDeliveryFormControls(pedido, reservoirs) {
+  const form = document.querySelector("#delivery-form");
+  const reservoirGrid = document.querySelector("#reservoir-grid");
+  const addButton = document.querySelector("#add-reservoir-button");
+
+  if (!form || !reservoirGrid) {
+    return;
+  }
+
+  const update = () => updateDeliveryControlSummary(pedido);
+
+  form.querySelector("#quantidade_entregue_litros")?.addEventListener("input", update);
+  form.querySelector("#entrega_parcial")?.addEventListener("change", update);
+  reservoirGrid.addEventListener("input", update);
+
+  addButton?.addEventListener("click", () => {
+    if (routeState.reservoirCount >= 8) {
+      showToast("Limite de 8 reservatorios por entrega.");
+      return;
+    }
+
+    const index = routeState.reservoirCount;
+    routeState.reservoirCount += 1;
+    reservoirGrid.insertAdjacentHTML("beforeend", reservoirFields(index, reservoirs[index]));
+    update();
+  });
+
+  update();
+}
+
+function updateDeliveryControlSummary(pedido) {
+  const form = document.querySelector("#delivery-form");
+  const summary = document.querySelector("#reservoir-summary");
+  const partialHint = document.querySelector("#partial-delivery-hint");
+
+  if (!form || !summary) {
+    return;
+  }
+
+  const formData = new FormData(form);
+  const delivered = Number(formData.get("quantidade_entregue_litros") || 0);
+  const requested = Number(pedido?.quantidade_solicitada_litros || 0);
+  const reservoirRows = buildReservoirRows("preview", formData, []).filter(hasReservoirContent);
+  const reservoirTotal = reservoirRows.reduce((total, row) => total + Number(row.quantidade_entregue_litros || 0), 0);
+  const missing = delivered - reservoirTotal;
+  const partialInput = form.querySelector("#entrega_parcial");
+
+  if (partialInput && requested > 0 && delivered > 0 && delivered < requested) {
+    partialInput.checked = true;
+  }
+
+  summary.classList.toggle("warning", reservoirTotal > delivered);
+  summary.textContent = buildReservoirSummaryText(reservoirRows.length, reservoirTotal, delivered, missing);
+
+  if (partialHint) {
+    partialHint.textContent = buildPartialHint(delivered, requested, partialInput?.checked);
+  }
+}
+
+function buildReservoirSummaryText(count, reservoirTotal, delivered, missing) {
+  if (!count) {
+    return "Nenhum reservatorio informado. Voce pode salvar a entrega sem detalhar os reservatorios.";
+  }
+
+  if (reservoirTotal > delivered) {
+    return `Reservatorios somam ${formatLiters(reservoirTotal)}, acima dos ${formatLiters(delivered)} entregues.`;
+  }
+
+  if (missing > 0) {
+    return `${count} reservatorio${count === 1 ? "" : "s"} · ${formatLiters(reservoirTotal)} distribuidos · ${formatLiters(missing)} sem detalhar.`;
+  }
+
+  return `${count} reservatorio${count === 1 ? "" : "s"} · ${formatLiters(reservoirTotal)} distribuidos.`;
+}
+
+function buildPartialHint(delivered, requested, isPartial) {
+  if (!requested || !delivered) {
+    return "";
+  }
+
+  if (delivered < requested) {
+    return `Quantidade abaixo do solicitado (${formatLiters(requested)}). Entrega parcial marcada automaticamente.`;
+  }
+
+  if (isPartial) {
+    return "Entrega parcial marcada mesmo com quantidade igual ou maior que a solicitada.";
+  }
+
+  return "Quantidade cobre o solicitado.";
+}
+
+function validateDeliveryFormData(formData, pedido, existingDelivery = null) {
+  const preferences = getCompanyPreferences();
+  const delivered = positiveInteger(formData, "quantidade_entregue_litros", "Informe a quantidade entregue.");
+  const received = nonNegativeNumber(formData, "valor_recebido", "Informe um valor recebido valido.");
+  const requested = Number(pedido?.quantidade_solicitada_litros || 0);
+
+  if (!delivered || received === null) {
+    return false;
+  }
+
+  const arrival = optionalDateTime(formData, "horario_chegada");
+  const departure = optionalDateTime(formData, "horario_saida");
+  if (departure && arrival && new Date(departure) < new Date(arrival)) {
+    showToast("A saida nao pode ser anterior a chegada.");
+    return false;
+  }
+
+  const kmArrival = optionalNumber(formData, "quilometragem_chegada");
+  const kmDeparture = optionalNumber(formData, "quilometragem_saida");
+  if (kmArrival !== null && kmDeparture !== null && kmDeparture < kmArrival) {
+    showToast("A quilometragem de saida nao pode ser menor que a de chegada.");
+    return false;
+  }
+
+  if (requested > 0 && delivered < requested && formData.get("entrega_parcial") !== "on") {
+    showToast("Marque entrega parcial quando entregar menos que o solicitado.");
+    return false;
+  }
+
+  if (!preferences.permitir_entrega_parcial && requested > 0 && delivered < requested) {
+    showToast("A empresa nao permite entrega parcial nas preferencias.");
+    return false;
+  }
+
+  const photo = formData.get("foto_entrega");
+  if (preferences.exigir_foto_entrega && !existingDelivery?.foto_path && !(photo instanceof File && photo.size > 0)) {
+    showToast("Foto da entrega e obrigatoria pelas preferencias da empresa.");
+    return false;
+  }
+
+  if (preferences.exigir_assinatura_entrega && !existingDelivery?.assinatura_path && !routeState.signatureHasDrawing) {
+    showToast("Assinatura e obrigatoria pelas preferencias da empresa.");
+    return false;
+  }
+
+  const reservoirRows = buildReservoirRows("preview", formData, []).filter(hasReservoirContent);
+  const reservoirTotal = reservoirRows.reduce((total, row) => total + Number(row.quantidade_entregue_litros || 0), 0);
+  if (reservoirTotal > delivered) {
+    showToast("A soma dos reservatorios nao pode passar dos litros entregues.");
+    return false;
+  }
+
+  const overCapacity = reservoirRows.find((row) =>
+    row.capacidade_litros !== null && Number(row.quantidade_entregue_litros || 0) > Number(row.capacidade_litros)
+  );
+  if (overCapacity) {
+    showToast("Um reservatorio recebeu mais litros que a capacidade informada.");
+    return false;
+  }
+
+  return true;
+}
+
+function renderDeliveryReview(item, formData, existingDelivery, existingReservoirs) {
+  const container = document.querySelector("#delivery-review-container");
+  if (!container) {
+    return;
+  }
+
+  const pedido = getPedido(item.pedido_id);
+  const cliente = getCliente(pedido?.cliente_id);
+  const local = getLocal(pedido?.local_entrega_id);
+  const reservoirRows = buildReservoirRows("preview", formData, []).filter(hasReservoirContent);
+  const photo = formData.get("foto_entrega");
+  const hasNewPhoto = photo instanceof File && photo.size > 0;
+  const attachments = [
+    hasNewPhoto ? `Nova foto: ${photo.name || "imagem selecionada"}` : existingDelivery?.foto_path ? "Foto salva sera mantida" : "Sem foto",
+    routeState.signatureHasDrawing ? "Nova assinatura desenhada" : existingDelivery?.assinatura_path ? "Assinatura salva sera mantida" : "Sem assinatura"
+  ];
+
+  container.innerHTML = `
+    <section class="nested-panel delivery-review-panel">
+      <div class="panel-heading">
+        <h3>Revisar antes de salvar</h3>
+        <span class="status-pill info">Conferencia</span>
+      </div>
+      <dl class="details-list">
+        <div><dt>Cliente</dt><dd>${escapeHtml(cliente?.nome || "-")}</dd></div>
+        <div><dt>Endereco</dt><dd>${escapeHtml(local?.endereco || "-")}</dd></div>
+        <div><dt>Chegada</dt><dd>${formatDateTime(optionalDateTime(formData, "horario_chegada"))}</dd></div>
+        <div><dt>Saida</dt><dd>${formatDateTime(optionalDateTime(formData, "horario_saida"))}</dd></div>
+        <div><dt>Litros entregues</dt><dd>${formatLiters(formData.get("quantidade_entregue_litros"))}</dd></div>
+        <div><dt>Entrega parcial</dt><dd>${formData.get("entrega_parcial") === "on" ? "Sim" : "Nao"}</dd></div>
+        <div><dt>Recebedor</dt><dd>${escapeHtml(formData.get("nome_recebedor") || "-")}</dd></div>
+        <div><dt>Pagamento</dt><dd>${formatPaymentMethod(formData.get("forma_pagamento"))} · ${formatCurrency(formData.get("valor_recebido"))}</dd></div>
+        <div><dt>Anexos</dt><dd>${escapeHtml(attachments.join(" · "))}</dd></div>
+      </dl>
+      ${buildReservoirReview(reservoirRows)}
+      <div class="button-row">
+        <button class="ghost-button" type="button" id="edit-delivery-review">Voltar para editar</button>
+        <button class="button" type="button" id="confirm-delivery-save">Confirmar e salvar</button>
+      </div>
+    </section>
+  `;
+
+  container.scrollIntoView({ behavior: "smooth", block: "start" });
+
+  document.querySelector("#edit-delivery-review")?.addEventListener("click", () => {
+    container.innerHTML = "";
+  });
+
+  document.querySelector("#confirm-delivery-save")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    await saveDelivery(item, formData, existingDelivery, existingReservoirs);
+  });
+}
+
+function buildReservoirReview(rows) {
+  const visibleRows = rows.filter(hasReservoirContent);
+  if (!visibleRows.length) {
+    return `<div class="empty-state compact-empty">Nenhum reservatorio detalhado.</div>`;
+  }
+
+  return `
+    <div class="delivery-review-list">
+      ${visibleRows.map((row, index) => `
+        <div class="delivery-review-item">
+          <strong>${escapeHtml(row.descricao || `Reservatorio ${index + 1}`)}</strong>
+          <span>${formatLiters(row.quantidade_entregue_litros)} entregues${row.capacidade_litros !== null ? ` · capacidade ${formatLiters(row.capacidade_litros)}` : ""}</span>
+          ${row.observacoes ? `<small>${escapeHtml(row.observacoes)}</small>` : ""}
+        </div>
+      `).join("")}
+    </div>
+  `;
 }
 
 async function loadDelivery(orderId) {
   const { data, error } = await supabaseClient
     .from("entregas")
-    .select("id, pedido_id, horario_chegada, horario_saida, quilometragem_chegada, quilometragem_saida, quantidade_entregue_litros, entrega_parcial, nome_recebedor, forma_pagamento, valor_recebido, foto_path, assinatura_path, observacoes, status")
+    .select("id, numero_entrega, pedido_id, horario_chegada, horario_saida, quilometragem_chegada, quilometragem_saida, quantidade_entregue_litros, entrega_parcial, nome_recebedor, forma_pagamento, valor_recebido, foto_path, assinatura_path, observacoes, status")
     .eq("pedido_id", orderId)
     .maybeSingle();
 
@@ -590,6 +1140,10 @@ async function saveDelivery(item, formData, existingDelivery, existingReservoirs
 
   const profile = getCurrentProfile();
   const pedido = getPedido(item.pedido_id);
+  if (!validateDeliveryFormData(formData, pedido, existingDelivery)) {
+    return;
+  }
+
   const payload = {
     empresa_id: profile.empresa_id,
     pedido_id: item.pedido_id,
@@ -633,12 +1187,14 @@ async function saveDelivery(item, formData, existingDelivery, existingReservoirs
 
   if (!navigator.onLine) {
     const deliveryId = existingDelivery?.id || crypto.randomUUID();
+    const offlineFileWarnings = getOfflineDeliveryFileWarnings(formData);
     enqueueSupabaseMutation({
       table: "entregas",
       operation: "upsert",
       payload: existingDelivery?.id ? payload : { ...payload, id: deliveryId },
       options: { onConflict: "pedido_id" },
-      label: "Entrega registrada"
+      label: "Entrega registrada",
+      warnings: offlineFileWarnings
     });
 
     buildReservoirRows(deliveryId, formData, existingReservoirs).forEach((row) => {
@@ -660,10 +1216,23 @@ async function saveDelivery(item, formData, existingDelivery, existingReservoirs
       label: "Pedido concluido"
     });
 
-    warnOfflineDeliveryFiles(formData);
+    showOfflineDeliveryFileWarnings(offlineFileWarnings);
     pedido.status = "concluido";
+    upsertDeliverySummary({
+      id: deliveryId,
+      numero_entrega: existingDelivery?.numero_entrega,
+      pedido_id: item.pedido_id,
+      horario_chegada: payload.horario_chegada,
+      horario_saida: payload.horario_saida,
+      quantidade_entregue_litros: payload.quantidade_entregue_litros,
+      valor_recebido: payload.valor_recebido,
+      foto_path: existingDelivery?.foto_path || null,
+      assinatura_path: existingDelivery?.assinatura_path || null,
+      status: "concluido"
+    });
     routeState.activeDeliveryFormId = null;
     document.querySelector("#delivery-form-container").innerHTML = "";
+    ensureSelectedRouteItemVisible();
     renderRouteList();
     renderSelectedRouteItem();
     return;
@@ -694,11 +1263,22 @@ async function saveDelivery(item, formData, existingDelivery, existingReservoirs
 
   await saveReservoirs(delivery.id, formData, existingReservoirs);
   await markOrderCompleted(item.pedido_id);
+  if (existingDelivery?.status !== "concluido") {
+    await recordStatusHistory({
+      entidadeTipo: "entrega",
+      entidadeId: delivery.id,
+      statusAnterior: existingDelivery?.status || "em_entrega",
+      statusNovo: "concluido",
+      observacao: "Entrega concluida pela rota."
+    });
+  }
 
   pedido.status = "concluido";
-  showToast("Entrega concluida.");
+  showToast(existingDelivery?.status === "concluido" ? "Entrega atualizada." : "Entrega concluida.");
   routeState.activeDeliveryFormId = null;
   await loadPedidos();
+  await loadDeliveriesForRoute();
+  ensureSelectedRouteItemVisible();
   renderRouteList();
   renderSelectedRouteItem();
 }
@@ -756,7 +1336,7 @@ async function saveReservoirs(deliveryId, formData, existingReservoirs) {
 }
 
 function buildReservoirRows(deliveryId, formData, existingReservoirs) {
-  return [0, 1, 2, 3].map((index) => ({
+  return getReservoirIndexes(formData, existingReservoirs).map((index) => ({
     id: existingReservoirs[index]?.id,
     empresa_id: getCurrentProfile().empresa_id,
     entrega_id: deliveryId,
@@ -764,21 +1344,51 @@ function buildReservoirRows(deliveryId, formData, existingReservoirs) {
     capacidade_litros: optionalInteger(formData, `reservatorio_capacidade_${index}`),
     quantidade_entregue_litros: optionalInteger(formData, `reservatorio_quantidade_${index}`) || 0,
     observacoes: optionalText(formData, `reservatorio_observacoes_${index}`)
-  })).filter((row) => row.descricao || row.capacidade_litros !== null || row.quantidade_entregue_litros > 0 || row.observacoes);
+  })).filter((row) => row.id || hasReservoirContent(row));
 }
 
-function warnOfflineDeliveryFiles(formData) {
+function getReservoirIndexes(formData, existingReservoirs) {
+  const indexes = new Set();
+  existingReservoirs.forEach((_, index) => indexes.add(index));
+
+  for (const key of formData.keys()) {
+    const match = String(key).match(/^reservatorio_(?:descricao|capacidade|quantidade|observacoes)_(\d+)$/);
+    if (match) {
+      indexes.add(Number(match[1]));
+    }
+  }
+
+  return [...indexes].sort((a, b) => a - b);
+}
+
+function hasReservoirContent(row) {
+  return Boolean(row.descricao || row.capacidade_litros !== null || Number(row.quantidade_entregue_litros || 0) > 0 || row.observacoes);
+}
+
+function getOfflineDeliveryFileWarnings(formData) {
+  const warnings = [];
   const photo = formData.get("foto_entrega");
   if (photo instanceof File && photo.size > 0) {
-    showToast("A foto nao foi anexada offline. Envie a imagem depois que sincronizar.");
+    warnings.push("A foto nao foi salva offline. Depois da sincronizacao, reabra a entrega online para enviar a imagem.");
   }
 
   if (routeState.signatureHasDrawing) {
-    showToast("A assinatura nao foi anexada offline. Reenvie quando estiver online.");
+    warnings.push("A assinatura nao foi salva offline. Depois da sincronizacao, reabra a entrega online para enviar a assinatura.");
   }
+
+  return warnings;
+}
+
+function showOfflineDeliveryFileWarnings(warnings) {
+  warnings.forEach((warning) => showToast(warning));
 }
 
 async function markOrderCompleted(orderId) {
+  const pedido = getPedido(orderId);
+  if (pedido?.status === "concluido") {
+    return;
+  }
+
   const { error } = await supabaseClient
     .from("pedidos")
     .update({ status: "concluido" })
@@ -786,17 +1396,85 @@ async function markOrderCompleted(orderId) {
 
   if (error) {
     showToast("Entrega salva, mas o pedido nao foi marcado como concluido.");
+    return;
   }
+
+  await recordStatusHistory({
+    entidadeTipo: "pedido",
+    entidadeId: orderId,
+    statusAnterior: pedido?.status || null,
+    statusNovo: "concluido",
+    observacao: "Pedido concluido no registro da entrega."
+  });
 }
 
 function getFilteredRouteItems() {
   return routeState.agenda
     .filter((item) => !routeState.motoristaFilter || item.motorista_id === routeState.motoristaFilter)
+    .filter((item) => matchesRouteView(getPedido(item.pedido_id)?.status))
     .sort(compareRouteItems);
+}
+
+function ensureSelectedRouteItemVisible() {
+  const items = getFilteredRouteItems();
+  if (!items.length) {
+    routeState.selectedScheduleId = null;
+    return;
+  }
+
+  if (!items.some((item) => item.id === routeState.selectedScheduleId)) {
+    routeState.selectedScheduleId = items[0].id;
+  }
 }
 
 function getSelectedRouteItem() {
   return routeState.agenda.find((item) => item.id === routeState.selectedScheduleId) || null;
+}
+
+function getRouteItemsForCurrentDriver() {
+  return routeState.agenda
+    .filter((item) => !routeState.motoristaFilter || item.motorista_id === routeState.motoristaFilter)
+    .sort(compareRouteItems);
+}
+
+function getNextPendingRouteItem() {
+  return getRouteItemsForCurrentDriver().filter((item) => isPendingRouteStatus(getPedido(item.pedido_id)?.status))[0] || null;
+}
+
+function matchesRouteView(status) {
+  if (routeState.statusView === "concluidas") {
+    return status === "concluido";
+  }
+
+  if (routeState.statusView === "todas") {
+    return true;
+  }
+
+  return isPendingRouteStatus(status);
+}
+
+function isPendingRouteStatus(status) {
+  return !["concluido", "cancelado"].includes(status);
+}
+
+function getDeliveryByOrderId(orderId) {
+  return routeState.entregas.find((delivery) => delivery.pedido_id === orderId) || null;
+}
+
+function upsertDeliverySummary(delivery) {
+  routeState.entregas = [
+    ...routeState.entregas.filter((item) => item.pedido_id !== delivery.pedido_id),
+    delivery
+  ];
+}
+
+function isRouteItemLate(item, pedido) {
+  if (!item?.data_inicio || !isPendingRouteStatus(pedido?.status)) {
+    return false;
+  }
+
+  const tolerance = Number(getCompanyPreferences().alerta_atraso_minutos || 0) * 60000;
+  return new Date(item.data_inicio).getTime() + tolerance < Date.now();
 }
 
 function canOperateRouteItem(item) {
@@ -806,7 +1484,7 @@ function canOperateRouteItem(item) {
   }
 
   if (isAdmin(profile) || isSupervisor(profile)) {
-    return true;
+    return isAdmin(profile) || employeeIdInScope(item.motorista_id, routeState.visibleEmployeeIds);
   }
 
   return isDriverEmployee(profile) && item.motorista_id === profile.id;
@@ -848,6 +1526,15 @@ function getDriverOptions(emptyLabel) {
   return [["", emptyLabel], ...routeState.motoristas.map((driver) => [driver.id, driver.nome])];
 }
 
+function getPaymentOptions(selectedValue = "") {
+  const options = getActivePaymentMethodOptions();
+  if (selectedValue && !options.some(([value]) => value === selectedValue)) {
+    return [...options, [selectedValue, `${formatPaymentMethod(selectedValue)} (inativa)`]];
+  }
+
+  return options;
+}
+
 function compareRouteItems(a, b) {
   const orderDiff = Number(a.ordem || 0) - Number(b.ordem || 0);
   if (orderDiff !== 0) {
@@ -867,6 +1554,15 @@ function selectField(name, label, selectedValue, options) {
   `;
 }
 
+function routeViewButton(value, label) {
+  const isActive = routeState.statusView === value;
+  return `
+    <button type="button" data-route-view="${value}" class="${isActive ? "active" : ""}" role="tab" aria-selected="${isActive}">
+      ${label}
+    </button>
+  `;
+}
+
 function inputField(name, label, value = "", type = "text", required = false, step = "") {
   return `
     <div class="field">
@@ -883,6 +1579,10 @@ function textareaField(name, label, value = "") {
       <textarea id="${name}" name="${name}">${escapeHtml(value || "")}</textarea>
     </div>
   `;
+}
+
+function renderReservoirFields(reservoirs = []) {
+  return Array.from({ length: routeState.reservoirCount }, (_, index) => reservoirFields(index, reservoirs[index])).join("");
 }
 
 function reservoirFields(index, reservoir = {}) {
@@ -968,6 +1668,15 @@ function buildGoogleMapsLink(latitude, longitude, address) {
   return `<a class="ghost-button compact-button" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${target}">Google Maps</a>`;
 }
 
+function buildPhoneLink(phone) {
+  const digits = onlyDigits(phone);
+  if (!digits) {
+    return `<span class="ghost-button compact-button disabled-link">Sem telefone</span>`;
+  }
+
+  return `<a class="ghost-button compact-button" href="tel:${digits}">Ligar</a>`;
+}
+
 function buildWazeLink(latitude, longitude, address) {
   if (latitude && longitude) {
     return `<a class="ghost-button compact-button" target="_blank" rel="noopener" href="https://waze.com/ul?ll=${latitude},${longitude}&navigate=yes">Waze</a>`;
@@ -989,6 +1698,100 @@ function buildWhatsAppLink(phone, name, item) {
     valor: formatCurrency(pedido?.valor_total),
     numero_entrega: item.id?.slice(0, 8) || "-"
   }, "Avisar saida");
+}
+
+function renderRouteSummary() {
+  const container = document.querySelector("#route-summary");
+  if (!container) {
+    return;
+  }
+
+  const items = getRouteItemsForCurrentDriver();
+  const completed = items.filter((item) => getPedido(item.pedido_id)?.status === "concluido");
+  const late = items.filter((item) => isRouteItemLate(item, getPedido(item.pedido_id)));
+  const liters = items.reduce((total, item) => {
+    const pedido = getPedido(item.pedido_id);
+    const delivery = getDeliveryByOrderId(item.pedido_id);
+    const delivered = Number(delivery?.quantidade_entregue_litros || 0);
+    return total + (delivered > 0 ? delivered : Number(pedido?.quantidade_solicitada_litros || 0));
+  }, 0);
+  const value = items.reduce((total, item) => {
+    const pedido = getPedido(item.pedido_id);
+    const delivery = getDeliveryByOrderId(item.pedido_id);
+    const received = Number(delivery?.valor_recebido || 0);
+    return total + (received > 0 ? received : Number(pedido?.valor_total || 0));
+  }, 0);
+
+  container.innerHTML = `
+    ${summaryCard("Entregas", String(items.length))}
+    ${summaryCard("Concluidas", String(completed.length))}
+    ${summaryCard("Atrasadas", String(late.length), late.length ? "warning" : "")}
+    ${summaryCard("Litros/valor", `${formatLiters(liters)} · ${formatCurrency(value)}`)}
+  `;
+}
+
+function summaryCard(label, value, modifier = "") {
+  return `
+    <div class="metric route-summary-card ${modifier ? `route-summary-card-${modifier}` : ""}">
+      <span>${escapeHtml(label)}</span>
+      <strong>${escapeHtml(value)}</strong>
+    </div>
+  `;
+}
+
+function buildDeliveryFileNotice(pedido, delivery) {
+  if (pedido?.status !== "concluido") {
+    return "";
+  }
+
+  const missing = [];
+  if (!delivery) {
+    missing.push("registro da entrega");
+  } else {
+    if (!delivery.foto_path) {
+      missing.push("foto");
+    }
+    if (!delivery.assinatura_path) {
+      missing.push("assinatura");
+    }
+  }
+
+  if (!missing.length) {
+    return "";
+  }
+
+  return `
+    <div class="alert-item route-file-alert">
+      Entrega concluida sem ${formatMissingItems(missing)}. Abra o registro da entrega quando estiver online para conferir os anexos.
+    </div>
+  `;
+}
+
+function buildCompletedDeliverySummary(pedido, delivery) {
+  if (pedido?.status !== "concluido" || !delivery) {
+    return "";
+  }
+
+  const attachmentText = [
+    delivery.foto_path ? "foto salva" : "sem foto",
+    delivery.assinatura_path ? "assinatura salva" : "sem assinatura"
+  ].join(" · ");
+
+  return `
+    <section class="nested-panel route-completed-summary">
+      <div class="panel-heading compact-heading">
+        <h3>Entrega concluida</h3>
+        <span class="status-pill active">Registro ${delivery.numero_entrega || delivery.id?.slice(0, 8) || "-"}</span>
+      </div>
+      <dl class="details-list">
+        <div><dt>Chegada</dt><dd>${formatDateTime(delivery.horario_chegada)}</dd></div>
+        <div><dt>Saida</dt><dd>${formatDateTime(delivery.horario_saida)}</dd></div>
+        <div><dt>Litros entregues</dt><dd>${formatLiters(delivery.quantidade_entregue_litros)}</dd></div>
+        <div><dt>Valor recebido</dt><dd>${formatCurrency(delivery.valor_recebido)}</dd></div>
+        <div><dt>Anexos</dt><dd>${escapeHtml(attachmentText)}</dd></div>
+      </dl>
+    </section>
+  `;
 }
 
 function updateDateLabel(date) {
@@ -1125,6 +1928,18 @@ function formatCurrency(value) {
 
 function formatLiters(value) {
   return `${Number(value || 0).toLocaleString("pt-BR")} L`;
+}
+
+function formatMissingItems(items) {
+  if (items.length <= 1) {
+    return items[0] || "anexo";
+  }
+
+  return `${items.slice(0, -1).join(", ")} e ${items.at(-1)}`;
+}
+
+function onlyDigits(value) {
+  return String(value || "").replace(/\D/g, "");
 }
 
 async function getSignatureBlob() {

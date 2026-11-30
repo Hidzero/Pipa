@@ -49,15 +49,47 @@ export function getQueueSummary() {
   const queue = readQueue();
   const failed = queue.filter((action) => action.lastError).length;
   const withAttempts = queue.filter((action) => Number(action.attempts || 0) > 0).length;
+  const byTable = countBy(queue, "table");
+  const byOrigin = countBy(queue, "originRoute");
+  const dates = queue.map((action) => action.createdAt).filter(Boolean).sort();
   return {
     total: queue.length,
     failed,
     withAttempts,
-    pending: queue.length - failed
+    pending: queue.length - failed,
+    byTable,
+    byOrigin,
+    oldestAt: dates[0] || null,
+    newestAt: dates.at(-1) || null
   };
 }
 
-export function enqueueSupabaseMutation({ table, operation, payload, match = null, options = null, label = "Alteracao" }) {
+export function getQueueExportData() {
+  return {
+    app: "Pipa Entregas",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    summary: getQueueSummary(),
+    queue: readQueue()
+  };
+}
+
+export function downloadQueueBackup() {
+  const data = getQueueExportData();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const link = document.createElement("a");
+  const date = new Date().toISOString().slice(0, 10);
+  link.href = URL.createObjectURL(blob);
+  link.download = `fila-offline-pipa-${date}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+export function isQueueSyncing() {
+  return isSyncing;
+}
+
+export function enqueueSupabaseMutation({ table, operation, payload, match = null, options = null, label = "Alteracao", warnings = [] }) {
   enqueueOfflineAction({
     type: "supabase-mutation",
     table,
@@ -65,7 +97,8 @@ export function enqueueSupabaseMutation({ table, operation, payload, match = nul
     payload,
     match,
     options,
-    label
+    label,
+    warnings
   });
   showToast(`${label} salvo localmente. Sera sincronizado quando a internet voltar.`);
 }
@@ -156,16 +189,30 @@ export function renderConnectionStatus() {
   const status = document.querySelector("#connection-status");
   const pending = document.querySelector("#pending-sync-count");
   const queue = readQueue();
+  const failed = queue.filter((action) => action.lastError).length;
 
   if (status) {
     status.textContent = getConnectionLabel();
     status.classList.toggle("offline", !navigator.onLine);
+    status.classList.toggle("warning", failed > 0);
   }
 
   if (pending) {
-    pending.textContent = `${queue.length} pendente${queue.length === 1 ? "" : "s"}`;
-    pending.title = queue.length ? "Existem alteracoes aguardando sincronizacao." : "Sem pendencias de sincronizacao.";
+    pending.textContent = failed
+      ? `${queue.length} pendente${queue.length === 1 ? "" : "s"} · ${failed} erro${failed === 1 ? "" : "s"}`
+      : `${queue.length} pendente${queue.length === 1 ? "" : "s"}`;
+    pending.title = queue.length
+      ? "Existem alteracoes aguardando sincronizacao."
+      : "Sem pendencias de sincronizacao.";
   }
+}
+
+function countBy(queue, field) {
+  return queue.reduce((accumulator, action) => {
+    const key = action[field] || "nao_informado";
+    accumulator[key] = (accumulator[key] || 0) + 1;
+    return accumulator;
+  }, {});
 }
 
 export function setupConnectivityListeners() {
@@ -187,12 +234,14 @@ export function setupConnectivityListeners() {
 
 export async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) {
-    return;
+    return null;
   }
 
   try {
-    await navigator.serviceWorker.register("./service-worker.js");
+    const registration = await navigator.serviceWorker.register("./service-worker.js");
+    return registration;
   } catch (error) {
     console.warn("Falha ao registrar service worker", error);
+    return null;
   }
 }

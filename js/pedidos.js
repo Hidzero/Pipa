@@ -1,10 +1,12 @@
-import { buildWhatsAppAnchor, loadCompanyContext } from "./empresa.js";
+import { buildWhatsAppAnchor, getActivePaymentMethodOptions, loadCompanyContext } from "./empresa.js";
+import { loadOrderHistory, recordStatusHistory, renderTimeline } from "./historico.js";
 import { enqueueSupabaseMutation, renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canCancelOrders, canCreateOrders, canEditOrderFinancials, canEditOrderOperations } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
 import { showToast } from "./ui.js";
+import { validateOptionalDateInput } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -319,6 +321,16 @@ function renderSelectedOrder() {
         ${buildWhatsAppLink(cliente?.telefone, cliente?.nome, pedido)}
       </div>
     </section>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2 class="panel-title">Historico do pedido</h2>
+          <p class="field-hint">Status, agenda, entrega, pagamento e alteracoes registradas.</p>
+        </div>
+      </div>
+      <div id="order-history" class="empty-state">Carregando historico...</div>
+    </section>
   `;
 
   document.querySelector("#edit-order-button")?.addEventListener("click", () => {
@@ -329,6 +341,27 @@ function renderSelectedOrder() {
   document.querySelector("#cancel-order-button")?.addEventListener("click", async () => {
     await cancelOrder(pedido);
   });
+
+  renderOrderTimeline(pedido.id);
+}
+
+async function renderOrderTimeline(pedidoId) {
+  const container = document.querySelector("#order-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadOrderHistory(pedidoId, {
+    clientes: orderState.clientes,
+    locais: orderState.locais
+  });
+
+  if (orderState.selectedOrderId !== pedidoId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para este pedido.");
 }
 
 function renderOrderForm() {
@@ -361,7 +394,7 @@ function renderOrderForm() {
           ${inputField("quantidade_solicitada_litros", "Quantidade em litros", pedido?.quantidade_solicitada_litros, "number", true, "1")}
           ${inputField("data_hora_solicitada", "Data e horario", toDateTimeLocal(pedido?.data_hora_solicitada), "datetime-local")}
           ${canEditFinancials ? inputField("valor_total", "Valor", pedido?.valor_total ?? 0, "number", true, "0.01") : readonlyField("Valor", formatCurrency(pedido?.valor_total || 0))}
-          ${canEditFinancials ? selectField("forma_pagamento", "Forma de pagamento", pedido?.forma_pagamento || "", paymentMethods) : readonlyField("Forma de pagamento", formatPaymentMethod(pedido?.forma_pagamento))}
+          ${canEditFinancials ? selectField("forma_pagamento", "Forma de pagamento", pedido?.forma_pagamento || "", getPaymentOptions(pedido?.forma_pagamento)) : readonlyField("Forma de pagamento", formatPaymentMethod(pedido?.forma_pagamento))}
           ${selectField("prioridade", "Prioridade", pedido?.prioridade || "normal", priorities)}
           ${selectField("status", "Status", pedido?.status || "aguardando_confirmacao", statusOptions)}
         </div>
@@ -453,6 +486,16 @@ async function saveOrder(formData, existingOrder = {}) {
     return;
   }
 
+  if (isEdit && existingOrder.status !== payload.status) {
+    await recordStatusHistory({
+      entidadeTipo: "pedido",
+      entidadeId: existingOrder.id,
+      statusAnterior: existingOrder.status,
+      statusNovo: payload.status,
+      observacao: "Status alterado pela tela de pedidos."
+    });
+  }
+
   showToast(isEdit ? "Pedido atualizado." : "Pedido cadastrado.");
   orderState.formMode = null;
   document.querySelector("#order-form-container").innerHTML = "";
@@ -487,6 +530,13 @@ async function cancelOrder(pedido) {
   }
 
   showToast("Pedido cancelado.");
+  await recordStatusHistory({
+    entidadeTipo: "pedido",
+    entidadeId: pedido.id,
+    statusAnterior: pedido.status,
+    statusNovo: "cancelado",
+    observacao: reason.trim() || "Cancelado pelo usuario"
+  });
   await loadPedidos();
 }
 
@@ -576,6 +626,14 @@ function getOrderStatusOptionsForForm() {
   return orderStatuses.filter(([value]) => !["cancelado", "concluido"].includes(value));
 }
 
+function getPaymentOptions(selectedValue = "") {
+  const options = getActivePaymentMethodOptions();
+  if (selectedValue && !options.some(([value]) => value === selectedValue)) {
+    return [...options, [selectedValue, `${formatPaymentMethod(selectedValue)} (inativa)`]];
+  }
+  return options;
+}
+
 function selectField(name, label, selectedValue, options) {
   return `
     <div class="field">
@@ -624,8 +682,12 @@ function optionalText(formData, field) {
 }
 
 function optionalDateTime(formData, field) {
-  const value = optionalText(formData, field);
-  return value ? new Date(value).toISOString() : null;
+  const validation = validateOptionalDateInput(formData.get(field));
+  if (!validation.ok) {
+    showToast(validation.message);
+    return null;
+  }
+  return validation.value ? new Date(validation.value).toISOString() : null;
 }
 
 function positiveInteger(formData, field, message) {

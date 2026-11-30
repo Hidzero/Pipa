@@ -1,10 +1,13 @@
 import { requestPasswordReset } from "./auth.js";
+import { loadEmployeeHistory, renderTimeline } from "./historico.js";
 import { renderConnectionStatus } from "./offline.js";
 import { bindPagination, getPageItems, normalizePage, renderPagination } from "./pagination.js";
 import { canManageEmployees, canManageTruckAssignments, canViewTeam, formatAccessLevel, formatOperationalRole, isSupervisor } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
 import { supabaseClient, isSupabaseConfigured } from "./supabase.js";
+import { employeeIdInScope, filterByEmployeeScope, loadVisibleEmployeeIds } from "./team-scope.js";
 import { showToast } from "./ui.js";
+import { isEndBeforeStart, validateBrazilianPhone, validateDateInput, validateOptionalDateInput } from "./validators.js";
 
 const app = document.querySelector("#app");
 
@@ -13,6 +16,7 @@ const employeeState = {
   caminhoes: [],
   vinculos: [],
   supervisorLinks: [],
+  visibleEmployeeIds: null,
   selectedEmployeeId: null,
   currentPage: 1,
   searchTerm: "",
@@ -65,6 +69,7 @@ export async function renderFuncionariosPage() {
 
   renderShell();
   bindShellEvents();
+  employeeState.visibleEmployeeIds = await loadVisibleEmployeeIds();
   await Promise.all([loadCaminhoes(), loadVinculos(), loadSupervisorLinks()]);
   await loadFuncionarios();
 }
@@ -206,7 +211,7 @@ async function loadVinculos() {
     return;
   }
 
-  employeeState.vinculos = data || [];
+  employeeState.vinculos = filterByEmployeeScope(data || [], employeeState.visibleEmployeeIds, "motorista_id");
 }
 
 async function loadSupervisorLinks() {
@@ -329,6 +334,15 @@ function renderSelectedEmployee() {
 
     ${isDriver ? renderDriverTruckHistory(funcionario) : ""}
     ${renderSupervisorSection(funcionario)}
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2 class="panel-title">Historico do funcionario</h2>
+          <p class="field-hint">Entregas, agenda, caminhoes e supervisao.</p>
+        </div>
+      </div>
+      <div id="employee-history" class="empty-state">Carregando historico...</div>
+    </section>
   `;
 
   document.querySelector("#edit-employee-button")?.addEventListener("click", () => {
@@ -385,6 +399,27 @@ function renderSelectedEmployee() {
       await endSupervisorLink(button.dataset.endSupervisorLink);
     });
   });
+
+  renderEmployeeTimeline(funcionario.id);
+}
+
+async function renderEmployeeTimeline(funcionarioId) {
+  const container = document.querySelector("#employee-history");
+  if (!container) {
+    return;
+  }
+
+  const events = await loadEmployeeHistory(funcionarioId, {
+    funcionarios: employeeState.funcionarios,
+    caminhoes: employeeState.caminhoes
+  });
+
+  if (employeeState.selectedEmployeeId !== funcionarioId) {
+    return;
+  }
+
+  container.className = "";
+  container.innerHTML = renderTimeline(events, "Nenhum historico encontrado para este funcionario.");
 }
 
 function renderDriverTruckHistory(funcionario) {
@@ -606,11 +641,17 @@ async function saveEmployee(formData, existingEmployee = {}) {
     return;
   }
 
+  const telefone = validateBrazilianPhone(formData.get("telefone"));
+  if (!telefone.ok) {
+    showToast(telefone.message);
+    return;
+  }
+
   const payload = {
     nome: requiredText(formData, "nome", "Informe o nome do funcionario."),
     email: optionalText(formData, "email")?.toLowerCase() || null,
     password: optionalText(formData, "password"),
-    telefone: optionalText(formData, "telefone"),
+    telefone: telefone.value,
     nivel_acesso: String(formData.get("nivel_acesso") || "funcionario"),
     funcao: String(formData.get("funcao") || "motorista"),
     cargo: optionalText(formData, "cargo"),
@@ -749,6 +790,11 @@ async function saveDriverAssignment(funcionario, formData) {
     return;
   }
 
+  if (!employeeIdInScope(funcionario.id, employeeState.visibleEmployeeIds)) {
+    showToast("Voce so pode vincular caminhoes a funcionarios da sua equipe.");
+    return;
+  }
+
   if (!navigator.onLine) {
     showToast("Vinculo motorista x caminhao precisa de internet.");
     return;
@@ -756,15 +802,20 @@ async function saveDriverAssignment(funcionario, formData) {
 
   const profile = getCurrentProfile();
   const caminhaoId = requiredText(formData, "caminhao_id", "Selecione o caminhao.");
-  const dataInicio = requiredText(formData, "data_inicio", "Informe a data inicial.");
-  const dataFim = optionalText(formData, "data_fim");
+  const dataInicioValidation = validateDateInput(formData.get("data_inicio"), "Informe a data inicial.");
+  const dataFimValidation = validateOptionalDateInput(formData.get("data_fim"), "Informe uma data final valida.");
+  const dataInicio = dataInicioValidation.value;
+  const dataFim = dataFimValidation.value;
   const tipo = String(formData.get("tipo") || "principal");
 
-  if (!caminhaoId || !dataInicio) {
+  if (!caminhaoId || !dataInicioValidation.ok || !dataFimValidation.ok) {
+    if (!dataInicioValidation.ok || !dataFimValidation.ok) {
+      showToast(dataInicioValidation.message || dataFimValidation.message);
+    }
     return;
   }
 
-  if (dataFim && new Date(`${dataFim}T00:00:00`) < new Date(`${dataInicio}T00:00:00`)) {
+  if (isEndBeforeStart(dataInicio, dataFim)) {
     showToast("A data final nao pode ser anterior ao inicio.");
     return;
   }
@@ -861,6 +912,11 @@ async function endDriverAssignment(id) {
     return;
   }
 
+  if (!employeeIdInScope(assignment.motorista_id, employeeState.visibleEmployeeIds)) {
+    showToast("Voce so pode encerrar vinculos de funcionarios da sua equipe.");
+    return;
+  }
+
   const endDate = window.prompt("Informe a data final do vinculo:", toInputDate(new Date()));
   if (endDate === null) {
     return;
@@ -924,9 +980,13 @@ async function saveSupervisorLink(funcionario, formData) {
 
   const profile = getCurrentProfile();
   const supervisorId = requiredText(formData, "supervisor_id", "Selecione o supervisor.");
-  const dataInicio = requiredText(formData, "data_inicio", "Informe a data inicial.");
+  const dataInicioValidation = validateDateInput(formData.get("data_inicio"), "Informe a data inicial.");
+  const dataInicio = dataInicioValidation.value;
 
-  if (!supervisorId || !dataInicio) {
+  if (!supervisorId || !dataInicioValidation.ok) {
+    if (!dataInicioValidation.ok) {
+      showToast(dataInicioValidation.message);
+    }
     return;
   }
 

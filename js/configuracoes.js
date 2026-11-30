@@ -1,4 +1,4 @@
-import { loadCompanyContext } from "./empresa.js";
+import { getAllPaymentMethodOptions, getCompanyPreferences, loadCompanyContext } from "./empresa.js";
 import { renderConnectionStatus } from "./offline.js";
 import { canManageCompanySettings } from "./permissions.js";
 import { getCurrentProfile } from "./state.js";
@@ -15,6 +15,7 @@ const settingsState = {
 };
 
 const messageTypes = [
+  ["contato", "Contato inicial"],
   ["confirmacao", "Confirmacao de pedido"],
   ["saida_entrega", "Saida para entrega"],
   ["recibo", "Envio de recibo"],
@@ -76,7 +77,7 @@ async function loadSettings() {
   const [empresaResult, mensagensResult] = await Promise.all([
     supabaseClient
       .from("empresas")
-      .select("id, nome, nome_fantasia, documento, telefone, whatsapp_principal, email, endereco, logo_path, texto_recibo, observacoes_operacionais")
+      .select("id, nome, nome_fantasia, documento, telefone, whatsapp_principal, email, endereco, logo_path, texto_recibo, observacoes_operacionais, formas_pagamento_ativas, preferencias")
       .eq("id", profile.empresa_id)
       .single(),
     supabaseClient
@@ -110,6 +111,11 @@ function renderSettings() {
     renderUnavailable("Empresa nao encontrada.");
     return;
   }
+
+  const preferences = {
+    ...getCompanyPreferences(),
+    ...(empresa.preferencias || {})
+  };
 
   app.innerHTML = `
     <section class="section-stack">
@@ -157,6 +163,40 @@ function renderSettings() {
       <section class="panel">
         <div class="panel-heading">
           <div>
+            <h2 class="panel-title">Preferencias operacionais</h2>
+            <p class="field-hint">Essas regras controlam pagamentos, entrega, recibo e agenda.</p>
+          </div>
+        </div>
+
+        <form class="form" id="preferences-settings-form">
+          <section class="nested-panel">
+            <h3>Formas de pagamento aceitas</h3>
+            <div class="checkbox-grid">
+              ${getAllPaymentMethodOptions().map(([value, label]) => checkboxField("formas_pagamento_ativas", value, label, getActivePaymentValues(empresa).includes(value))).join("")}
+            </div>
+          </section>
+
+          <section class="nested-panel">
+            <h3>Regras de entrega e agenda</h3>
+            <div class="form-grid">
+              ${inputField("alerta_atraso_minutos", "Alerta de atraso em minutos", preferences.alerta_atraso_minutos, "number")}
+              ${inputField("intervalo_agendamento_minutos", "Intervalo padrao da agenda em minutos", preferences.intervalo_agendamento_minutos, "number")}
+            </div>
+            <div class="checkbox-grid">
+              ${checkboxField("permitir_entrega_parcial", "true", "Permitir entrega parcial", preferences.permitir_entrega_parcial)}
+              ${checkboxField("exigir_foto_entrega", "true", "Exigir foto no registro de entrega", preferences.exigir_foto_entrega)}
+              ${checkboxField("exigir_assinatura_entrega", "true", "Exigir assinatura no registro de entrega", preferences.exigir_assinatura_entrega)}
+              ${checkboxField("baixar_recibo_automaticamente", "true", "Baixar recibo automaticamente ao gerar PDF", preferences.baixar_recibo_automaticamente)}
+            </div>
+          </section>
+
+          <button class="button" type="submit">Salvar preferencias</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-heading">
+          <div>
             <h2 class="panel-title">Mensagens de WhatsApp</h2>
             <p class="field-hint">Use variaveis como {empresa}, {cliente}, {data}, {quantidade}, {valor}, {numero_entrega} e {recibo_url}.</p>
           </div>
@@ -181,7 +221,56 @@ function renderSettings() {
     await saveMessageSettings(new FormData(event.currentTarget));
   });
 
+  document.querySelector("#preferences-settings-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await savePreferenceSettings(new FormData(event.currentTarget));
+  });
+
   renderConnectionStatus();
+}
+
+async function savePreferenceSettings(formData) {
+  if (!navigator.onLine) {
+    showToast("Preferencias precisam de internet.");
+    return;
+  }
+
+  const paymentValues = formData.getAll("formas_pagamento_ativas").map(String);
+  if (!paymentValues.length) {
+    showToast("Selecione pelo menos uma forma de pagamento.");
+    return;
+  }
+
+  const preferences = {
+    permitir_entrega_parcial: formData.get("permitir_entrega_parcial") === "true",
+    exigir_foto_entrega: formData.get("exigir_foto_entrega") === "true",
+    exigir_assinatura_entrega: formData.get("exigir_assinatura_entrega") === "true",
+    baixar_recibo_automaticamente: formData.get("baixar_recibo_automaticamente") === "true",
+    alerta_atraso_minutos: nonNegativeInteger(formData, "alerta_atraso_minutos", "Informe um alerta de atraso valido."),
+    intervalo_agendamento_minutos: positiveInteger(formData, "intervalo_agendamento_minutos", "Informe um intervalo de agenda valido.")
+  };
+
+  if (preferences.alerta_atraso_minutos === null || preferences.intervalo_agendamento_minutos === null) {
+    return;
+  }
+
+  const { error } = await supabaseClient
+    .from("empresas")
+    .update({
+      formas_pagamento_ativas: paymentValues,
+      preferencias: preferences
+    })
+    .eq("id", getCurrentProfile().empresa_id);
+
+  if (error) {
+    showToast(error.message || "Nao foi possivel salvar preferencias.");
+    return;
+  }
+
+  showToast("Preferencias salvas.");
+  await loadCompanyContext(true);
+  await loadSettings();
+  renderSettings();
 }
 
 function renderMessageCard(message) {
@@ -330,6 +419,7 @@ function normalizeMessages(messages) {
 
 function getDefaultMessage(type) {
   const defaults = {
+    contato: "Ola, {cliente}. Tudo bem? Aqui e da {empresa}.",
     confirmacao: "Ola, {cliente}. Seu pedido de {quantidade} litros foi confirmado para {data}.",
     saida_entrega: "Ola, {cliente}. Nosso caminhao saiu para sua entrega de agua.",
     recibo: "Ola, {cliente}. Segue o recibo da entrega numero {numero_entrega}.",
@@ -337,6 +427,21 @@ function getDefaultMessage(type) {
   };
 
   return defaults[type] || "";
+}
+
+function getActivePaymentValues(empresa) {
+  return Array.isArray(empresa.formas_pagamento_ativas) && empresa.formas_pagamento_ativas.length
+    ? empresa.formas_pagamento_ativas
+    : getAllPaymentMethodOptions().map(([value]) => value);
+}
+
+function checkboxField(name, value, label, checked = false) {
+  return `
+    <label class="check-control">
+      <input name="${name}" type="checkbox" value="${escapeAttribute(value)}" ${checked ? "checked" : ""}>
+      ${escapeHtml(label)}
+    </label>
+  `;
 }
 
 function getMessageLabel(type) {
@@ -372,6 +477,24 @@ function requiredText(formData, field, message) {
 function optionalText(formData, field) {
   const value = String(formData.get(field) || "").trim();
   return value || null;
+}
+
+function nonNegativeInteger(formData, field, message) {
+  const value = Number.parseInt(String(formData.get(field) || ""), 10);
+  if (!Number.isInteger(value) || value < 0) {
+    showToast(message);
+    return null;
+  }
+  return value;
+}
+
+function positiveInteger(formData, field, message) {
+  const value = Number.parseInt(String(formData.get(field) || ""), 10);
+  if (!Number.isInteger(value) || value <= 0) {
+    showToast(message);
+    return null;
+  }
+  return value;
 }
 
 function getFileExtension(name, type) {
